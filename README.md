@@ -1,7 +1,5 @@
 # air-traffic
 
-[![CI](https://github.com/jchigg2000-git/air-traffic/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jchigg2000-git/air-traffic/actions/workflows/ci.yml)
-
 **Enterprise AI Control Plane** — a unified control + observability *spine* across every
 major AI vendor.
 
