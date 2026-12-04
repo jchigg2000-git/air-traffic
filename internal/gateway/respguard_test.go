@@ -215,11 +215,19 @@ func TestResponseGuardWindowAgreesWithWholeText(t *testing.T) {
 		"value at the very start":        "078-05-1120 is the number on file. " + filler,
 		"multibyte text around a value":  "Résumé reçu — «078-05-1120» — très bien, merci beaucoup à tous. " + filler,
 		"back to back values":            filler + "078-05-1120 415-555-0132 dana.reyes@example.org " + filler,
+		// Card after card with one space between: a scan that starts a group
+		// into the run pairs the groups up differently, every pairing fails
+		// Luhn, and the next card's first digits would be released. The kept
+		// context has to start where the two scans agree.
+		"a run of adjacent values": strings.Repeat("4111 1111 1111 1111 5500 0000 0000 0004 ", 8) + filler,
+		// No whitespace anywhere: the context has to find its footing on
+		// punctuation.
+		"values packed in JSON": strings.Repeat(`{"ssn":"078-05-1120","card":"4111111111111111","ip":"10.20.30.40"},`, 6),
 	}
 	for name, text := range cases {
 		t.Run(name, func(t *testing.T) {
 			want := wholeTextMask(text)
-			for _, chunk := range []int{1, 2, 5, 13, 64, 65} {
+			for _, chunk := range []int{1, 2, 3, 5, 13, 64, 65} {
 				g := &responseGuard{
 					chain:  &detect.Chain{Detectors: []detect.Detector{detect.NewRegex()}},
 					action: actionMask, holdback: 64, channels: map[string]*textChannel{},
@@ -497,4 +505,47 @@ func TestResponseGuardUnreadableStream(t *testing.T) {
 			t.Errorf("fail-%s: status %d, error %q", mode, resp.StatusCode, a.Error)
 		}
 	}
+}
+
+// When the guard stops scanning — the vendor ends the stream with an error of
+// its own, or an event too large to hold forces the fail-open bypass — the
+// text it was still holding goes out first. Otherwise the caller's reply has
+// a hole in it exactly one holdback wide.
+func TestResponseGuardReleasesHeldTextBeforeItStopsScanning(t *testing.T) {
+	const held = "Short reply, still inside the holdback."
+	delta := func(text string) string {
+		data, _ := json.Marshal(map[string]any{"type": "content_block_delta", "index": 0,
+			"delta": map[string]any{"type": "text_delta", "text": text}})
+		return "event: content_block_delta\ndata: " + string(data) + "\n\n"
+	}
+	newGuard := func(failClosed bool) *sseGuard {
+		g := &responseGuard{
+			chain:  &detect.Chain{Detectors: []detect.Detector{detect.NewRegex()}},
+			action: actionMask, holdback: 64, channels: map[string]*textChannel{},
+		}
+		return &sseGuard{g: g, eg: &anthropicEventGuard{g: g}, failClosed: failClosed}
+	}
+
+	t.Run("vendor error mid-stream", func(t *testing.T) {
+		sg := newGuard(true)
+		vendorError := "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+		out := string(sg.feed([]byte(delta(held)+vendorError))) + string(sg.end())
+		text, types := anthropicStreamText(t, out)
+		if text != held || types[len(types)-1] != "error" {
+			t.Errorf("text %q, events %v", text, types)
+		}
+	})
+
+	t.Run("oversized event under fail-open", func(t *testing.T) {
+		sg := newGuard(false)
+		huge := "data: " + strings.Repeat("x", maxSSELineBytes+1)
+		out := string(sg.feed([]byte(delta(held) + huge)))
+		at := strings.Index(out, huge)
+		if !sg.unguardable || at < 0 {
+			t.Fatalf("oversized event was not relayed under fail-open (unguardable=%v)", sg.unguardable)
+		}
+		if text, _ := anthropicStreamText(t, out[:at]); text != held {
+			t.Errorf("held text ahead of the bypass = %q, want %q", text, held)
+		}
+	})
 }

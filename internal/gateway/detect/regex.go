@@ -82,10 +82,6 @@ func NewRegex() *Regex {
 
 func (r *Regex) Name() string { return "regex" }
 
-// InProcess marks the regex tier as safe for Chain.RunLocal: it is pure,
-// linear-time and never leaves the process.
-func (r *Regex) InProcess() bool { return true }
-
 // SetPatternPack recompiles builtin + pack rules and atomically swaps the
 // recognizer set — the flywheel hot-reload path, no restart. Non-regex kinds
 // (deny lists, thresholds) are Presidio configuration and are skipped here.
@@ -110,9 +106,19 @@ func (r *Regex) SetPatternPack(rules []PatternRule) error {
 }
 
 func (r *Regex) Detect(_ context.Context, text string) ([]Span, error) {
+	spans, _ := r.DetectLocal(text)
+	return spans, nil
+}
+
+// DetectLocal is Detect plus the extent of every raw pattern match, validated
+// or not. It marks the regex tier as usable by Chain.ScanLocal: pure,
+// linear-time, and never leaving the process.
+func (r *Regex) DetectLocal(text string) ([]Span, []Extent) {
 	var spans []Span
+	var raw []Extent
 	for _, rec := range *r.compiled.Load() {
 		for _, loc := range rec.re.FindAllStringIndex(text, -1) {
+			raw = append(raw, Extent{Start: loc[0], End: loc[1]})
 			if rec.validate != nil && !rec.validate(text, loc[0], loc[1]) {
 				continue
 			}
@@ -122,7 +128,7 @@ func (r *Regex) Detect(_ context.Context, text string) ([]Span, error) {
 			})
 		}
 	}
-	return Merge(spans), nil
+	return Merge(spans), raw
 }
 
 // notHyphenAdjacent rejects hits glued to a hyphenated identifier on either

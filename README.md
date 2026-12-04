@@ -429,10 +429,17 @@ window, rescans the window as every delta arrives, and releases only text that h
 **holdback** (`GATEWAY_RESPONSE_HOLDBACK_BYTES`, default 64, range 48–4096). It never releases
 through a detected span, so a match still growing at the tail — or one that later text overrules,
 as `123-45-6789` is by a following `-0042` — waits whole. It keeps a tail of already-released
-text as left context, so `ORD-` still disqualifies the digits after it once it has gone out. The
-test for all of this is a single equality: across delta sizes from 1 to 400 bytes, the stream the
-caller reassembles must equal the mask of the complete reply
-(`TestResponseGuardMasksValuesSplitAcrossStreamDeltas`, `internal/gateway/respguard_test.go`).
+text as left context, so `ORD-` still disqualifies the digits after it once it has gone out —
+and that tail is not "the last N bytes". A regex scan resumes where its previous match ended, so a
+window that starts inside a run of matchable text pairs it up differently: begin one group into
+`4111 1111 1111 1111 5500 0000 0000 0004 …` and every 16-digit pairing straddles two cards, fails
+Luhn, and the cards go out unmasked. (The first version of this guard did exactly that; an
+independent review found it before it shipped.) The context therefore starts at the latest point
+that no raw pattern match crosses and that follows punctuation or whitespace, where a fresh scan
+and a scan of the whole reply provably agree. The test for all of this is a single equality: across
+delta sizes from 1 to 400 bytes, the stream the caller reassembles must equal the mask of the
+complete reply (`TestResponseGuardMasksValuesSplitAcrossStreamDeltas` and
+`TestResponseGuardWindowAgreesWithWholeText`, `internal/gateway/respguard_test.go`).
 
 **What it does to the wire.** Events that carry no guarded text pass byte-for-byte. A text delta
 is re-encoded with only its text replaced, one out for one in, plus one closing delta per text
@@ -451,9 +458,11 @@ never waved through silently.
   first deltas of a block arrive empty while it fills. The detector's own time is reported per
   request (`response_added_latency_ms`) and is not the cost that matters.
 - **The guarantee has a length.** A value the detectors recognize and no longer than the holdback
-  is masked before one byte of it is sent. A longer one (a custom pattern-pack rule, a pathological
-  address) can have its head released before the match completes; the remainder is still masked
-  and reported.
+  is masked before one byte of it is sent. A longer one (a custom pattern-pack rule, an email
+  address with a 70-character local part) can have its head released before the match completes;
+  the remainder is still masked and reported. And a run of more than eight holdbacks (512 bytes)
+  with no punctuation or whitespace at all — a block of base64 — leaves the window nowhere safe to
+  restart, so inside such a run the guard is best effort rather than exact.
 - **In-process detectors only**: the regex tier (the eight structured types above plus approved
   regex pack rules), its type guards, and the allow list. **No NER on replies** — a sidecar call
   per delta is not a latency a stream survives, and running it only on unstreamed replies would

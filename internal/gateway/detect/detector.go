@@ -127,44 +127,61 @@ func (c *Chain) admit(text string, sp Span) bool {
 	return true
 }
 
-// inProcess is implemented by an engine that runs inside the gateway process:
-// no network hop, no timeout, no failure mode. The response guard is limited
-// to these — it rescans a sliding window on every streamed delta, and a
-// sidecar round trip per delta is a latency bill no stream survives.
-type inProcess interface{ InProcess() bool }
+// Extent is the byte range of one raw pattern match, before any validator or
+// guard has ruled on it.
+type Extent struct{ Start, End int }
+
+// local is implemented by an engine that runs inside the gateway process: no
+// network hop, no timeout, no failure mode. The response guard is limited to
+// these — it rescans a sliding window on every streamed delta, and a sidecar
+// round trip per delta is a latency bill no stream survives.
+//
+// DetectLocal also returns every raw match, including the ones its validators
+// rejected. The guard needs them to choose where its window may start: a scan
+// that begins in the middle of what an earlier scan matched pairs the text up
+// differently and reaches a different verdict (see ScanLocal's caller).
+type local interface {
+	DetectLocal(text string) (spans []Span, raw []Extent)
+}
 
 // HasLocal reports whether the chain carries at least one in-process engine,
-// i.e. whether RunLocal can find anything at all.
+// i.e. whether ScanLocal can find anything at all.
 func (c *Chain) HasLocal() bool {
 	for _, d := range c.Detectors {
-		if lp, ok := d.(inProcess); ok && lp.InProcess() {
+		if _, ok := d.(local); ok {
 			return true
 		}
 	}
 	return false
 }
 
-// RunLocal runs only the in-process engines, with the same guards and allow
-// list as Run. It cannot fail, so it returns no errors: the response guard has
-// no detector-outage state to reason about.
-func (c *Chain) RunLocal(text string) []Span {
+// ScanLocal runs only the in-process engines, with the same guards and allow
+// list as Run, and returns the raw match extents beside the admitted spans. It
+// cannot fail, so it returns no errors: the response guard has no
+// detector-outage state to reason about.
+func (c *Chain) ScanLocal(text string) (spans []Span, raw []Extent) {
 	var all []Span
 	for _, d := range c.Detectors {
-		lp, ok := d.(inProcess)
-		if !ok || !lp.InProcess() {
+		ld, ok := d.(local)
+		if !ok {
 			continue
 		}
-		spans, err := d.Detect(context.Background(), text)
-		if err != nil {
-			continue
-		}
-		for _, sp := range spans {
+		found, extents := ld.DetectLocal(text)
+		raw = append(raw, extents...)
+		for _, sp := range found {
 			if c.admit(text, sp) {
 				all = append(all, sp)
 			}
 		}
 	}
-	return Merge(all)
+	return Merge(all), raw
+}
+
+// RunLocal is ScanLocal for a caller that holds the whole text and so has no
+// use for the raw extents.
+func (c *Chain) RunLocal(text string) []Span {
+	spans, _ := c.ScanLocal(text)
+	return spans
 }
 
 // Merge sorts spans and collapses overlaps: the union wins the extent, the

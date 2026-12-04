@@ -484,6 +484,22 @@ for the context a guard needs; the floor is 48 for the same reason. **Rejected:*
 "safe-looking" text early (digits withheld, letters released) — it leaks the shape of the reply's
 timing and breaks on the first custom rule.
 
+**The left context starts at a scan sync point, not at a byte count.** The first cut of this kept
+"the last 64 bytes released" as context. An independent review (one pass, before landing) showed
+that leaks: a regex scan resumes where its previous match ended, so a window starting mid-run in
+`4111 1111 1111 1111 5500 0000 0000 0004 …` pairs the groups across two cards, every pairing fails
+Luhn, and whole card numbers are released — reproduced with 3- and 13-byte deltas, now pinned in
+`TestResponseGuardWindowAgreesWithWholeText`. The context now starts at the latest position that
+no raw match (validated or not, any pattern) crosses and that follows ASCII punctuation or
+whitespace other than a hyphen; from there a fresh scan and the whole-text scan are in the same
+state, so the equality holds by induction from the start of the field. The detectors expose raw
+match extents for this (`detect.Chain.ScanLocal`). Where no such position exists for 8× the
+holdback, the context is cut blind and the guarantee is best effort — bounded scan cost was chosen
+over exactness inside a kilobyte of unbroken base64. A throwaway randomized comparison (60,000
+texts built from values, lookalikes and separators, random delta sizes and holdbacks, no raw match
+over 40 bytes) found no difference from the whole-text mask after the change; it was not
+committed, because this repo does not carry generated suites.
+
 **In-process detectors only, on streamed and unstreamed replies alike.** A sidecar call per delta
 is not survivable. Running Presidio on unstreamed replies only was the tempting half-measure and
 was **rejected**: coverage would then depend on whether the caller set `stream: true`, which is

@@ -15,9 +15,11 @@ package gateway
 //	released ◄──────────────┐
 //	… already sent │ left context │ pending text ……………………… │ holdback │
 //	                 (kept, never   (scanned every delta;       (the newest
-//	                  re-sent)       a span here is masked       bytes: a value
-//	                                 before release)             may still be
-//	                                                             arriving)
+//	                  re-sent;       a span here is masked       bytes: a value
+//	                  starts where   before release)             may still be
+//	                  a fresh scan                               arriving)
+//	                  agrees with
+//	                  the whole one)
 //
 // The guarantee, stated as narrowly as it is true: a value the in-process
 // detectors recognize, no longer than the holdback, is masked (or the stream
@@ -49,15 +51,14 @@ import (
 )
 
 const (
-	// leftContextBytes of already-released text stay in the scan window so a
-	// detector's left-hand checks (a word boundary, the hyphen-adjacency
-	// guard) see the same neighbours they would in the whole reply.
-	leftContextBytes = 64
-	// maxHoldFactor bounds how long one still-growing span may be held. A
-	// match that keeps extending (an "email" whose domain never ends) would
-	// otherwise pin the buffer for the whole stream; past holdback×this it is
-	// masked as it stands and released.
+	// maxHoldFactor bounds, as a multiple of the holdback, the two things
+	// that could otherwise grow for the whole stream: one still-extending
+	// span held at the tail (an "email" whose domain never ends), and the
+	// left context kept across a run with no place to restart a scan.
 	maxHoldFactor = 8
+	// fallbackContextBytes is the left context kept when such a run forces a
+	// blind cut (see syncPoint).
+	fallbackContextBytes = 64
 	// maxGuardedJSONBytes is the largest unstreamed reply the guard will
 	// parse. Larger is unguardable rather than relayed unscanned.
 	maxGuardedJSONBytes = 4 << 20
@@ -82,10 +83,12 @@ type responseGuard struct {
 type textChannel struct {
 	path  string
 	index int
-	// ctx is the tail of the ORIGINAL text already released (never the masked
-	// form — the detector must see what the vendor sent). pending is received
-	// and not yet released. released counts original bytes sent so far, which
-	// is what turns a window offset into an offset into the whole field.
+	// ctx is a tail of the ORIGINAL text already released (never the masked
+	// form — the detector must see what the vendor sent), starting at a point
+	// where a fresh scan agrees with a scan of the whole field (syncPoint).
+	// pending is received and not yet released. released counts original
+	// bytes sent so far, which is what turns a window offset into an offset
+	// into the whole field.
 	ctx      string
 	pending  string
 	released int
@@ -164,7 +167,7 @@ func (g *responseGuard) release(ch *textChannel, final bool) string {
 	}
 
 	started := time.Now()
-	spans := g.chain.RunLocal(window)
+	spans, raw := g.chain.ScanLocal(window)
 	g.scanTime += time.Since(started)
 
 	if !final {
@@ -211,7 +214,7 @@ func (g *responseGuard) release(ch *textChannel, final bool) string {
 
 	out := window[base:cut]
 	ch.released += len(out)
-	ch.ctx = tailBytes(window[:cut], leftContextBytes)
+	ch.ctx = window[syncPoint(window, raw, cut, g.holdback*maxHoldFactor):cut]
 	ch.pending = window[cut:]
 	if g.action == actionMask {
 		out = redact.Mask(out, apply)
@@ -219,16 +222,58 @@ func (g *responseGuard) release(ch *textChannel, final bool) string {
 	return out
 }
 
-// tailBytes returns at most the last n bytes of s, starting on a rune.
-func tailBytes(s string, n int) string {
-	if len(s) <= n {
-		return s
+// syncPoint chooses where the next scan window starts: the latest position at
+// or before cut from which a scan of window[p:] reaches the same verdicts as
+// the scan of the whole field did. That is not "the last N bytes". A regex
+// scan resumes where its previous match ended, so a window that starts inside
+// a run of matchable text pairs it up differently: begin one group into
+// "4111 1111 1111 1111 5500 0000 0000 0004 …" and every 16-digit pairing
+// straddles two cards, fails its checksum, and the cards go out unmasked.
+//
+// Two conditions make a position safe. No raw match — validated or not, from
+// any pattern — crosses it, so both scans are between matches there. And the
+// byte before it is ASCII punctuation or whitespace other than a hyphen, so a
+// word-boundary assertion and the hyphen-adjacency guard see the same thing
+// at the start of the window as they did mid-text.
+//
+// The window's own start is always safe (by induction from the start of the
+// field), so when nothing later qualifies the context is simply kept. Only a
+// run longer than limit with no safe position at all — a kilobyte of base64,
+// say — forces a blind cut, and there the guarantee degrades to best effort
+// rather than the scan cost growing with the reply.
+func syncPoint(window string, raw []detect.Extent, cut, limit int) int {
+	lo := max(1, cut-limit)
+	crossed := make([]bool, cut-lo+1) // crossed[i]: a raw match crosses lo+i
+	for _, m := range raw {
+		for p := max(m.Start+1, lo); p < m.End && p <= cut; p++ {
+			crossed[p-lo] = true
+		}
 	}
-	i := len(s) - n
-	for i < len(s) && !utf8.RuneStart(s[i]) {
-		i++
+	for p := cut; p >= lo; p-- {
+		if !crossed[p-lo] && isSeparator(window[p-1]) {
+			return p
+		}
 	}
-	return s[i:]
+	if lo == 1 {
+		return 0
+	}
+	p := cut - fallbackContextBytes
+	for p < cut && !utf8.RuneStart(window[p]) {
+		p++
+	}
+	return p
+}
+
+// isSeparator reports whether b is an ASCII byte that is neither a regex word
+// character nor a hyphen.
+func isSeparator(b byte) bool {
+	switch {
+	case b >= 0x80, b == '-', b == '_':
+		return false
+	case b >= '0' && b <= '9', b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z':
+		return false
+	}
+	return true
 }
 
 // fill writes the guard's findings onto the request report.
@@ -451,6 +496,14 @@ func (sg *sseGuard) feed(chunk []byte) []byte {
 			sg.stopped = true
 			return append(out, sg.eg.refusal("response guard could not scan an oversized stream event and GATEWAY_FAIL_MODE=closed")...)
 		}
+		// What the guard was still holding belongs ahead of the bytes it is
+		// about to stop reading; dropping it would cut a hole in the reply.
+		for _, ev := range sg.finishEvents() {
+			out = append(out, ev...)
+		}
+		if sg.stopped {
+			return out
+		}
 		sg.bypass = true
 		out = append(out, sg.buf...)
 		sg.buf = nil
@@ -672,9 +725,10 @@ func (a *anthropicEventGuard) event(ev map[string]any) (before [][]byte, changed
 		if rest := a.g.flush(path); rest != "" {
 			return [][]byte{anthropicTextDelta(index, rest)}, false
 		}
-	case "message_stop":
-		// Every block should already have stopped; if the vendor skipped one,
-		// its held text still goes out before the message ends.
+	case "message_stop", "error":
+		// Every block should already have stopped; if the vendor skipped one
+		// — or is ending the stream with an error of its own — the held text
+		// still goes out first. A caller's SDK stops reading at the error.
 		return a.finish(), false
 	}
 	return nil, false
@@ -722,6 +776,9 @@ type openAIEventGuard struct {
 func (o *openAIEventGuard) event(ev map[string]any) (before [][]byte, changed bool) {
 	choices, isChunk := ev["choices"].([]any)
 	if !isChunk {
+		if _, vendorError := ev["error"]; vendorError {
+			return o.finish(), false // held text goes out ahead of the vendor's error
+		}
 		return nil, false
 	}
 	o.envelope = map[string]any{}
