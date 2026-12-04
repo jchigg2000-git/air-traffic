@@ -1000,8 +1000,10 @@ func (s *Server) relayGuardedStream(w http.ResponseWriter, body io.Reader, d dia
 		if sg.failClosed {
 			audit.Error = model.GatewayErrResponseUnguardable
 		}
-	case g.runCut:
+	case g.runCut && !g.blocked:
 		// Scanned, but not as one text: flagged, never refused (see runCut).
+		// A reply the guard went on to refuse was not relayed at all, and its
+		// report already says block.
 		audit.ResponseGuard = model.ResponseUnguardable
 	}
 	g.fill(audit)

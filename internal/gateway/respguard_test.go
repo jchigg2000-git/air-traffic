@@ -943,6 +943,20 @@ func TestResponseGuardCutRunIsMarked(t *testing.T) {
 		t.Errorf("response_guard %q, error %q: want unguardable and no error", a.ResponseGuard, a.Error)
 	}
 
+	// A cut reply the guard then refused for a value it found was not
+	// relayed: its report says block and scanned, not "relayed flagged".
+	blocked := append(append([]string{}, blocks[:len(blocks)-1]...), "3456, per the intake form. Call 415-555-0132.")
+	gw = guardedGateway(t, sseUpstream(t, anthropicBlocksSSE(blocked, 5)).URL, "block", discardLogger())
+	srvB := httptest.NewServer(gw.Routes())
+	defer srvB.Close()
+	resp = postMessages(t, srvB.URL, cleanStreamRequest)
+	raw, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if a := gw.audits.drain()[0]; !strings.Contains(string(raw), "response blocked by gateway policy") ||
+		a.ResponseAction != actionBlock || a.ResponseGuard != model.ResponseScanned {
+		t.Errorf("blocked after a cut: response_guard %q, response_action %q", a.ResponseGuard, a.ResponseAction)
+	}
+
 	// Under the cap nothing is cut, and the report says scanned.
 	maxHeldEventBytes = 4 << 20
 	gw = guardedGateway(t, sseUpstream(t, anthropicBlocksSSE(blocks, 5)).URL, "mask", discardLogger())
