@@ -205,6 +205,14 @@ type EnforcementReport struct {
 	// control plane; empty when none is applied or the action is pinned by
 	// GATEWAY_REDACT_ACTION.
 	PolicyBaseline string `json:"policy_baseline,omitempty"`
+	// ActionDefaulted is true when the gateway takes its action from policy
+	// (GATEWAY_REDACT_ACTION=per_policy) but holds no pulled policy action, so
+	// Action is its built-in default (mask) — chosen by neither the control
+	// plane nor the gateway's config. A gateway restarted while the control
+	// plane has no policy sits here; so does a fresh one before its first
+	// pull. Distinguishes that posture from a pinned action, which also
+	// reports no PolicyBaseline.
+	ActionDefaulted bool `json:"action_defaulted,omitempty"`
 	// PackVersion is the pattern-pack version the gateway last took, including
 	// one it rejected (that version is recorded so it is not re-fetched).
 	PackVersion *int `json:"pack_version,omitempty"`

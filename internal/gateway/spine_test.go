@@ -484,3 +484,54 @@ func TestHeartbeatCarriesPulledVersions(t *testing.T) {
 	}
 	check(beat(), "healthcare", 5, 4)
 }
+
+// The heartbeat tells a gateway enforcing its built-in default (it takes its
+// action from policy and holds none) apart from one whose action is pinned:
+// both carry no policy_baseline. PIVOT-13's restart leg.
+func TestHeartbeatReportsDefaultedAction(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"type":"message"}`)
+	}))
+	defer upstream.Close()
+	ctx := context.Background()
+	beat := func(gw *Server, fcp *fakeControlPlane) model.EnforcementReport {
+		t.Helper()
+		if err := gw.pushHeartbeat(ctx); err != nil {
+			t.Fatalf("heartbeat: %v", err)
+		}
+		fcp.mu.Lock()
+		defer fcp.mu.Unlock()
+		var rep model.EnforcementReport
+		b, _ := json.Marshal(fcp.heartbeats[len(fcp.heartbeats)-1])
+		if err := json.Unmarshal(b, &rep); err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+
+	gw, fcp := newSpineGateway(t, upstream.URL)
+	if rep := beat(gw, fcp); !rep.ActionDefaulted || rep.Action != "mask" || rep.PolicyBaseline != "" {
+		t.Errorf("before any pull: %+v, want action_defaulted with action mask", rep)
+	}
+	// The control plane has no policy: the pull leaves the default in place.
+	if err := gw.pullOnce(ctx); err != nil {
+		t.Fatalf("pull: %v", err)
+	}
+	if rep := beat(gw, fcp); !rep.ActionDefaulted {
+		t.Errorf("after a pull with no policy: %+v, want action_defaulted", rep)
+	}
+	fcp.policyJSON = `{"policy":{"baseline":"fintech","vendor_defaults":{},"vendors":{},"agentic":{},"budget":{}}}`
+	if err := gw.pullOnce(ctx); err != nil {
+		t.Fatalf("pull: %v", err)
+	}
+	if rep := beat(gw, fcp); rep.ActionDefaulted || rep.PolicyBaseline != "fintech" {
+		t.Errorf("after pulling a policy: %+v, want the pulled baseline and no default", rep)
+	}
+
+	// Pinned by config: no baseline either, but the operator chose it.
+	gw, fcp = newSpineGateway(t, upstream.URL)
+	gw.cfg.RedactAction = "mask"
+	if rep := beat(gw, fcp); rep.ActionDefaulted {
+		t.Errorf("pinned gateway reported action_defaulted: %+v", rep)
+	}
+}

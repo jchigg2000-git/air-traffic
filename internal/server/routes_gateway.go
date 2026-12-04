@@ -167,6 +167,7 @@ func (s *Server) handleGatewayStatus(w http.ResponseWriter, r *http.Request) {
 		// The pulled state behind Action, as the gateway reported it. Absent
 		// from an older gateway's heartbeat; see model.EnforcementReport.
 		PolicyBaseline  string `json:"policy_baseline,omitempty"`
+		ActionDefaulted bool   `json:"action_defaulted,omitempty"`
 		PackVersion     *int   `json:"pack_version,omitempty"`
 		KeystoreVersion *int   `json:"keystore_version,omitempty"`
 		DetectorRan     *bool  `json:"detector_ran,omitempty"`
@@ -185,7 +186,7 @@ func (s *Server) handleGatewayStatus(w http.ResponseWriter, r *http.Request) {
 			GatewayID: rep.GatewayID, BaseURL: rep.BaseURL, Action: rep.Action,
 			Detectors:      rep.Detectors,
 			Vendors:        rep.Vendors,
-			PolicyBaseline: rep.PolicyBaseline, PackVersion: rep.PackVersion,
+			PolicyBaseline: rep.PolicyBaseline, ActionDefaulted: rep.ActionDefaulted, PackVersion: rep.PackVersion,
 			KeystoreVersion: rep.KeystoreVersion, DetectorRan: rep.DetectorRan,
 			ResponseGuard: rep.ResponseGuard, ResponseHoldbackBytes: rep.ResponseHoldbackBytes,
 			LastSeen: rep.At, Fresh: rep.At.After(cutoff),

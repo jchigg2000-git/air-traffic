@@ -120,9 +120,9 @@ func (s *Server) pullPolicy(ctx context.Context) error {
 		// so the common cause of this is gone; say so out loud when it happens
 		// anyway rather than letting it stay silent. The control plane also
 		// raises a warning drift record for it (internal/policy/drift.go,
-		// from the heartbeat's PolicyBaseline). What PIVOT-13 still leaves
-		// open is the restart leg: after this gateway restarts it falls to
-		// actionMask with no baseline, and nothing flags that posture.
+		// from the heartbeat's PolicyBaseline). After this gateway restarts it
+		// falls to actionMask with no baseline; the heartbeat then reports
+		// action_defaulted, which raises the same warning.
 		if prev, ok := s.policyAction.Load().(string); ok && prev != "" {
 			s.log.Warn("control plane reports no applied policy while this gateway is still enforcing",
 				"enforcing", prev, "baseline", s.policyBaseline.Load())

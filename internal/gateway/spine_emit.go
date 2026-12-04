@@ -219,6 +219,7 @@ func (s *Server) pushHeartbeat(ctx context.Context) error {
 		Vendors:   vendors,
 	}
 	rep.PolicyBaseline, _ = s.policyBaseline.Load().(string)
+	rep.ActionDefaulted = s.cfg.RedactAction == "per_policy" && s.policyAction.Load() == nil
 	pack := int(s.packVersion.Load())
 	rep.PackVersion = &pack
 	if ks := s.keys.Load(); ks != nil {

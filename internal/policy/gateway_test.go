@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -140,6 +141,34 @@ func TestNoSplitBrainDriftWhenGatewayHasNoPulledBaseline(t *testing.T) {
 	RefreshDrift(st, time.Now().UTC())
 	if got := splitBrainDrift(st); len(got) != 0 {
 		t.Errorf("pinned gateway raised split-brain drift: %+v", got)
+	}
+}
+
+// PIVOT-13's restart leg: a gateway that holds no policy either is enforcing
+// its built-in default, which the control plane, saying nothing is applied,
+// cannot see. The heartbeat says so, and that is the same disagreement.
+func TestGatewayDriftWarnsWhenGatewayEnforcesItsDefault(t *testing.T) {
+	st := store.New() // no policy applied
+	rep := enforcingHeartbeat("", time.Now().UTC())
+	rep.Action, rep.ActionDefaulted = "mask", true
+	st.SetGatewayEnforcement(rep)
+	RefreshDrift(st, time.Now().UTC())
+
+	got := splitBrainDrift(st)
+	if len(got) != 1 {
+		t.Fatalf("split-brain records = %+v, want exactly one", got)
+	}
+	if d := got[0]; d.Severity != "warning" || d.Actual != "gateway enforcing its built-in default (action mask)" ||
+		!strings.Contains(d.Message, "neither side chose") {
+		t.Errorf("record = %+v", d)
+	}
+
+	// Once a policy is applied the gateway pulls it; until then the control
+	// plane already expects enforcement, so no split brain is raised.
+	Apply(st, model.Policy{Baseline: "healthcare"})
+	RefreshDrift(st, time.Now().UTC())
+	if got := splitBrainDrift(st); len(got) != 0 {
+		t.Errorf("defaulted gateway raised split-brain drift with a policy applied: %+v", got)
 	}
 }
 

@@ -47,7 +47,10 @@ func RefreshDrift(st *store.Store, ts time.Time) {
 // all is a warning (the label is aspirational); and a fresh gateway still
 // enforcing a pulled baseline while the control plane has no policy applied is
 // a warning (split brain, PIVOT-13 — the two halves disagree about what is in
-// force, and a restart of that gateway would drop to a third posture).
+// force, and a restart of that gateway would drop to a third posture). That
+// third posture — a gateway enforcing its built-in default because it holds
+// no policy either — is the same warning: the control plane says nothing is
+// applied while traffic is still being gated.
 func gatewayDrift(st *store.Store, ts time.Time) []model.DriftRecord {
 	expected := false
 	pol := st.GetPolicy()
@@ -72,14 +75,20 @@ func gatewayDrift(st *store.Store, ts time.Time) []model.DriftRecord {
 			_, fresh, everSeen := st.GatewayEnforcement(a.ID, c.Key, model.GatewayStaleAfter)
 			if fresh {
 				if rep, ok := firstListing(splitBrain, a.ID, c.Key); ok {
-					records = append(records, model.DriftRecord{
+					d := model.DriftRecord{
 						Vendor: a.ID, Capability: c.Key, Plane: c.Plane, Surface: c.Disposition,
 						Declared: "no policy applied", Actual: "gateway enforcing baseline " + rep.PolicyBaseline + " (action " + rep.Action + ")",
 						Severity: "warning",
 						Message: "control plane has no applied policy but gateway " + rep.GatewayID + " is still enforcing " + c.Key +
 							" under previously pulled baseline " + rep.PolicyBaseline + "; a restart of that gateway would fall back to its default action",
 						DetectedAt: ts,
-					})
+					}
+					if rep.PolicyBaseline == "" { // ActionDefaulted
+						d.Actual = "gateway enforcing its built-in default (action " + rep.Action + ")"
+						d.Message = "control plane has no applied policy and gateway " + rep.GatewayID + " holds none either; it is enforcing " +
+							c.Key + " under its built-in default action " + rep.Action + ", which neither side chose. Apply a policy to set it"
+					}
+					records = append(records, d)
 					emitGatewayDriftObs(st, a, c, "amber", "warning", ts)
 				}
 				continue
@@ -108,16 +117,17 @@ func gatewayDrift(st *store.Store, ts time.Time) []model.DriftRecord {
 }
 
 // enforcingWithoutPolicy returns the fresh heartbeats that still carry a
-// pulled policy baseline, sorted by gateway id so drift output is stable. An
-// empty PolicyBaseline means the gateway has never applied a pulled policy or
-// its action is pinned by GATEWAY_REDACT_ACTION — neither disagrees with a
-// control plane that has no policy. Freshness uses wall-clock time, matching
+// pulled policy baseline, or that report their action as the gateway's
+// built-in default (ActionDefaulted), sorted by gateway id so drift output is
+// stable. A heartbeat with neither has its action pinned by
+// GATEWAY_REDACT_ACTION, which does not disagree with a control plane that
+// has no policy: the operator chose it in the gateway's config. Freshness uses wall-clock time, matching
 // store.GatewayEnforcement, because heartbeats are stamped in real time.
 func enforcingWithoutPolicy(st *store.Store) []model.EnforcementReport {
 	cutoff := time.Now().UTC().Add(-model.GatewayStaleAfter)
 	var out []model.EnforcementReport
 	for _, rep := range st.ListGatewayEnforcement() {
-		if rep.PolicyBaseline != "" && rep.At.After(cutoff) {
+		if (rep.PolicyBaseline != "" || rep.ActionDefaulted) && rep.At.After(cutoff) {
 			out = append(out, rep)
 		}
 	}

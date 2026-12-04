@@ -149,6 +149,7 @@ func TestGatewayStatusReturnsPulledVersions(t *testing.T) {
 			`"policy_baseline":"fintech","pack_version":0,"keystore_version":7,"detector_ran":false,` +
 			`"response_guard":true,"response_holdback_bytes":64}`,
 		`{"gateway_id":"gw@old","base_url":"http://127.0.0.1:8126","action":"mask","vendors":{}}`,
+		`{"gateway_id":"gw@default","base_url":"http://127.0.0.1:8127","action":"mask","vendors":{},"action_defaulted":true}`,
 	} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, spineReq("POST", "/api/gateway/enforcement", strings.NewReader(body)))
@@ -174,7 +175,10 @@ func TestGatewayStatusReturnsPulledVersions(t *testing.T) {
 		got["response_guard"] != true || got["response_holdback_bytes"] != float64(64) {
 		t.Errorf("new gateway status = %v", got)
 	}
-	for _, k := range []string{"policy_baseline", "pack_version", "keystore_version", "detector_ran", "response_guard", "response_holdback_bytes"} {
+	if byID["gw@default"]["action_defaulted"] != true || got["action_defaulted"] != nil {
+		t.Errorf("action_defaulted: default gateway %v, new gateway %v", byID["gw@default"], got)
+	}
+	for _, k := range []string{"policy_baseline", "action_defaulted", "pack_version", "keystore_version", "detector_ran", "response_guard", "response_holdback_bytes"} {
 		if _, ok := byID["gw@old"][k]; ok {
 			t.Errorf("old heartbeat reports %s = %v, want absent", k, byID["gw@old"][k])
 		}

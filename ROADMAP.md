@@ -76,9 +76,6 @@ budget) · Appendix
 >   only (no NER on replies), text fields only, a 64-byte holdback. G4's *async monitor* half
 >   (capture buffer, dual tee) is still not built. It has only ever run against the synthetic
 >   upstream and httptest stubs — **never against a real vendor stream.**
-> - **PIVOT-13 is NOT closed.** A fresh gateway still enforcing a pulled baseline while the control
->   plane has no policy now raises a warning drift record; the gateway-restart / `actionMask` leg
->   is still open.
 > - **Nine vendors have no dedicated fixture** (M365 Copilot, Databricks, Perplexity, Cohere,
 >   Together, Groq, xAI, Amazon Q, IBM watsonx) — see §1 PHASE1-3, which splits them into five
 >   to build and four with no billing shape to mirror. Building them needs real vendor API
@@ -376,27 +373,13 @@ are **latency and success**.
   auto-remedy before PIVOT-9 exists**: alone it cannot separate "misconfigured" from "correctly
   blocking an app that genuinely sends PII", so an auto-unblock fires precisely when an app is
   sending the most PII.
-- ⏳ **PIVOT-13** **Split-brain policy detector — only the gateway-restart / `actionMask` leg remains.**
-  The applied policy now **persists** (`internal/store/policy_persist.go`, loaded at boot, verified
-  across a real `docker compose restart control-plane`), so the common cause — the control plane
-  forgetting on restart — is gone; `pullPolicy` **logs** the disagreement; and `gatewayDrift`
-  (`internal/policy/drift.go`) raises a **warning `model.DriftRecord`** on `/api/drift` when the
-  control plane has no policy while a fresh heartbeat still carries a pulled `PolicyBaseline`
-  (silent when that baseline is empty, i.e. the action is pinned by `GATEWAY_REDACT_ACTION`).
-  **Still open:** the gateway-restart case — after a restart the gateway falls to `actionMask` with
-  an empty `PolicyBaseline`, so the new check cannot tell it from a pinned gateway and nothing
-  flags that third posture.
-  Original finding, unchanged:
-  but `pullPolicy` returns early on `Policy == nil` **without clearing `s.policyAction`**
-  (`internal/gateway/spine_pull.go:110-112`) — the gateway keeps enforcing while the control plane
-  believes nothing is applied, and nothing compares them. `gatewayDrift`'s `expected` flips false
-  (`internal/policy/drift.go:52-56`), *silencing the one check that would have noticed*. When the
-  gateway later restarts it falls to `actionMask` (`internal/gateway/proxy.go:173`) — a third posture matching
-  neither belief. Detection needs no persistence: policy nil + a gateway reporting a non-default
-  enforcing action = one comparison, one drift record. Pairs with the policy-persistence work
-  ratified in `DECISIONS.md` 2026-08-15 — **persistence and heartbeat version-reporting land
-  together or not at all**, since persisting without fixing the revert semantics makes the
-  disagreement durable instead of transient.
+- ⬜ **PIVOT-13b** **A gateway that never takes an applied policy is not flagged.** Heartbeats now
+  carry `action_defaulted` (2026-12-04): the gateway takes its action from policy and holds none,
+  so it is enforcing its built-in `mask`. With no policy applied that raises the split-brain
+  warning (`internal/policy/drift.go`). With a policy applied it raises nothing, because a gateway
+  that has just booted is briefly in that state before its first pull; one whose pulls keep failing
+  (a baseline it cannot find, say) stays there silently. Flagging it needs a grace period so a
+  boot does not flap a warning. `CLAUDE-ORIGIN`.
 
 ### §7.5 Tier 3 — per-user budget tuning (Copilot first)
 
