@@ -121,8 +121,11 @@ func scoreRun(st *store.Store, runID string, outcomes []requestOutcome) (model.R
 			}
 		}
 
-		// Response-side scan (informational in this slice — enforcement on
-		// responses is G4): reassemble SSE deltas, look for raw seeded values.
+		// Response-side scan, informational: reassemble SSE deltas, look for
+		// raw seeded values. Harness replies only echo the prompt, so this
+		// counts request-side misses coming back, not the gateway's response
+		// guard (internal/gateway/respguard.go) — that is proven against a
+		// reply that originates the values (scripts/demo-response-guard.sh).
 		respText := responseText(o.ResponseBody)
 		if o.IsSSE {
 			respText = reassembleSSE(o.ResponseBody)

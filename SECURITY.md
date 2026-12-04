@@ -61,9 +61,14 @@ bytes**, and it is the component where a security bug has consequences outside t
 
 Three properties are worth knowing before you deploy it:
 
-- **Detection is request-side only.** Responses are relayed byte-faithfully; a leak on the way
-  back is scored informationally, not blocked. This is deferred work, not an oversight — see
-  `docs/plans/TODO-gateway-deferred.md`.
+- **Detection is request-side unless you turn the response guard on.** By default replies are
+  relayed byte-faithfully and a leak on the way back is not stopped. `GATEWAY_RESPONSE_GUARD=on`
+  scans replies — streamed ones through a holdback window, so a value split across SSE deltas is
+  still caught — under the same action as the request. It is narrower than the request filter on
+  purpose: in-process detectors only (no NER, so names and addresses in a reply go through), text
+  fields only (tool-call arguments and reasoning deltas are relayed as-is), and a value longer than
+  `GATEWAY_RESPONSE_HOLDBACK_BYTES` can have its head released before it is recognized. A blocked
+  stream is cut, not recalled. See README, "The other direction: the response guard".
 - **Redaction happens before the upstream call, and the upstream sees the redacted text.** What
   it does with that is its retention policy, not ours.
 - **`GATEWAY_FAIL_MODE` defaults to `closed`.** A detector that times out or errors fails the
@@ -116,6 +121,9 @@ chain should have caught.
   the posture is loopback-only.
 - `internal/gateway/proxy.go` — upstream request construction, the connect/TLS/response-header
   timeouts, and the byte-faithful response relay.
+- `internal/gateway/respguard.go` — the response guard: the release rule that decides when
+  streamed text may be sent, the SSE re-framing, and the fail-closed path for a reply it cannot
+  read.
 
 ## Known properties that are not vulnerabilities
 

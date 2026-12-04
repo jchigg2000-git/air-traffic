@@ -56,9 +56,11 @@ The Go floor is whatever `go.mod` says, currently **go 1.27** with the toolchain
 **go1.27.3** — the pin is deliberate and is there to pick up stdlib security fixes, so don't relax
 it to make a local build work. Node's floor is **22**, set by CI.
 
-Two optional extras are not part of the gate. `E2E_COMPOSE=1 ./scripts/e2e-gateway.sh` asserts a
+Three optional extras are not part of the gate. `E2E_COMPOSE=1 ./scripts/e2e-gateway.sh` asserts a
 running compose stack end to end and needs Docker; `docker compose -f
-deploy/presidio/docker-compose.yml up -d` brings up the NER tier alone. Neither runs in CI.
+deploy/presidio/docker-compose.yml up -d` brings up the NER tier alone;
+`./scripts/demo-response-guard.sh` proves the response guard against freshly built binaries on
+free ports and needs neither. None runs in CI.
 
 ## Getting it running
 
@@ -115,10 +117,16 @@ redacted value never reaches a log line or the audit stream, has its own CI job
 (`TestNoRedactedValueInLogsOrAudit`). If you touch `internal/gateway/detect`,
 `internal/gateway/redact` or `internal/redact`, expect to touch that guard too.
 
-**Request-side only.** Responses are relayed byte-faithfully and a leak on the way back is scored
-informationally rather than blocked. That is deferred work (G4), documented in
-[`docs/plans/TODO-gateway-deferred.md`](docs/plans/TODO-gateway-deferred.md) — a scan will keep
-rediscovering it, and it is not a defect to fix in passing.
+**Replies are relayed byte-faithfully unless the response guard is on.** The default relay does
+not look at what the vendor sends back, and with `GATEWAY_RESPONSE_GUARD` unset a change must leave
+those bytes exactly as they arrived. The opt-in guard (`internal/gateway/respguard.go`) is the
+response-side filter: in-process detectors only, text fields only, and a stated holdback. Its
+contract is one equality — a stream reassembled by the caller equals the mask of the whole reply,
+whatever the chunking — and `./scripts/demo-response-guard.sh` checks it end to end against real
+binaries without Docker. What it deliberately leaves alone (NER on replies, tool-call argument
+deltas, the async monitor) is in
+[`docs/plans/TODO-gateway-deferred.md`](docs/plans/TODO-gateway-deferred.md); a scan will keep
+rediscovering those, and they are not defects to fix in passing.
 
 **One port pair, two ways to run.** The control plane is `:8122`, the gateway `:8125`, the
 Presidio sidecar `:8126`, and the Vite dev server `:5202`. The compose stack and the bare `go run`

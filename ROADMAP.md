@@ -70,10 +70,12 @@ budget) · Appendix
 >   `lookup presidio ... no such host` in `detector_errors` and `503` on every proxied request.
 >   `docker compose up -d --force-recreate presidio` is the fix; the stray listener was the
 >   standalone `deploy/presidio` stack from a bare-mode e2e run (CONTRIBUTING: one or the other).
-> - **G4 response-side enforcement is still not built** and was not attempted. It is deferred by
->   design (`docs/plans/TODO-gateway-deferred.md`, README): responses relay byte-faithfully and a
->   streamed leak is scored informationally, not blocked. A gap scan will keep finding it; it is a
->   feature, not a defect.
+> - **The response guard is opt-in and narrower than the request filter — §3 GATEWAY-8 lists what
+>   it does not do.** With `GATEWAY_RESPONSE_GUARD` unset (the default, and what compose runs)
+>   replies still relay byte-faithfully and nothing scans them. With it on: in-process detectors
+>   only (no NER on replies), text fields only, a 64-byte holdback. G4's *async monitor* half
+>   (capture buffer, dual tee) is still not built. It has only ever run against the synthetic
+>   upstream and httptest stubs — **never against a real vendor stream.**
 > - **PIVOT-13 is NOT closed.** A fresh gateway still enforcing a pulled baseline while the control
 >   plane has no policy now raises a warning drift record; the gateway-restart / `actionMask` leg
 >   is still open.
@@ -81,8 +83,12 @@ budget) · Appendix
 >   Together, Groq, xAI, Amazon Q, IBM watsonx) — see §1 PHASE1-3, which splits them into five
 >   to build and four with no billing shape to mirror. Building them needs real vendor API
 >   documentation, not recall.
-> - The **Gateway Traffic** page and the Gateway Harness `allow_list` chip remain browser-unverified
->   (OWED-2). Only the Rigor Console has been opened in a real browser (2026-08-16 screenshots).
+> - The Gateway Harness `allow_list` chip remains browser-unverified (OWED-2). The **Gateway
+>   Traffic** page was loaded once in headless Chromium against a running stack on 2026-12-03 (five
+>   rows rendered, zero console or page errors; `docs/images/gateway-traffic-response-guard.png` is
+>   that render) — a render check, not a click-through: the filter box, Pause and Refresh were not
+>   exercised beyond one Pause click. The Rigor Console is the only page a person has opened
+>   (2026-08-16 screenshots).
 > - **Observations/reports store is still in-memory** — `policy.json`, the keystore (`keys.json`)
 >   and the harness flywheel state (`ratchet.jsonl`, `corpus/*.json`, `patterns.json`) are what
 >   persist across restarts.
@@ -158,7 +164,8 @@ budget) · Appendix
   through it, token counts reconciling exactly against meaning-to-making's independent cost store
   (`DECISIONS.md` 2026-08-15 "meaning-to-making unrouted"; `docs/plans/TODO-gateway-deferred.md`
   provenance note). **Still 🔶 because:** the Anthropic route has still only ever talked to the
-  synthetic replica, and the Gateway Traffic page has not been opened in a browser.
+  synthetic replica, and the Gateway Traffic page has only had a headless render check
+  (2026-12-03, see §0), not a person's click-through.
 - 🔶 **GATEWAY-6** (2026-08-15) Flywheel suppression: `allow_list` pattern-rule kind +
   `POST /api/harness/proposals` for owner-authored proposals. The flywheel could only ever
   raise recall; nothing could retire a false positive, and a score gate provably cannot (spaCy
@@ -170,8 +177,10 @@ budget) · Appendix
   build-verified only, not browser-verified (same standing gap as OWED-2).
 - ⬜ **GATEWAY-3** Deferred G-blocks — full detail lives in `docs/plans/TODO-gateway-deferred.md`
   (kept separate, code-referenced; not duplicated here). Summary pointer only:
-  - G3 (reversible tokenize + Redis vault), G4 (async monitor + response-side enforcement),
-    G5 (tokenization oracle, needs G3) — not started.
+  - G3 (reversible tokenize + Redis vault), G4's async monitor (in-pod capture buffer, dual tee,
+    surrogate-on-promotion), G5 (tokenization oracle, needs G3) — not started. G4's other half,
+    synchronous response-side enforcement, shipped 2026-12-03 as the opt-in response guard; what
+    it leaves open is GATEWAY-8 below.
   - G6 remainder (managed DLP adapters: Comprehend Medical / Google DLP / Azure PII) — not started.
   - G8 remainder (OTel trace-span depth) — not started; log-leak CI guard already shipped.
   - **G9 (horizontal scale)** — **deferred by ruling.** A Redis-backed budget counter needs a
@@ -182,6 +191,30 @@ budget) · Appendix
     else** — no owner `⛔ BLOCKS:` instruction exists for it.
   - G10-full (LLM-judge labeling, Synthea generation, shadow mode) — not started; no-GPU local
     ceiling is a deliberate design constraint, not a gap.
+- 🔶 **GATEWAY-8** (2026-12-03) **Response guard — shipped opt-in; these are its open edges.**
+  `GATEWAY_RESPONSE_GUARD=on` scans the vendor's reply under the request's action, with a
+  holdback window so a value split across SSE deltas is masked before any of it is sent
+  (`internal/gateway/respguard.go`; README "The other direction"; `DECISIONS.md` 2026-12-03).
+  `CLAUDE-ORIGIN`: built unattended, and every item below is an agent's reading of what is
+  missing, not an owner requirement.
+  **Marked 🔶 because** it has only ever met the synthetic upstream and httptest stubs — no real
+  Anthropic or OpenAI-compatible stream has gone through it, and real streams carry event types
+  (`ping`, `citations_delta`, vendor extensions) the tests do not.
+  - **No NER on replies.** In-process detectors only, so `PERSON_NAME` / `ADDRESS` in a reply go
+    through. Doing it needs sentence-boundary buffering and a per-window sidecar budget — a
+    time-to-first-token decision, which is an owner call.
+  - **Tool-call arguments and reasoning deltas are unguarded** (`input_json_delta`,
+    `tool_calls[].function.arguments`, `thinking` / `reasoning`). Guarding arguments means
+    buffering the whole call and walking its string leaves, as the request side does.
+  - **The harness does not score it.** `response_leaks` is still the informational count of
+    request-side misses echoed back (`internal/harness/score.go`); harness replies never originate
+    a value. A response-side recall number needs generated items whose *reply* carries the truth
+    spans (the mock upstream's `X-Harness-Leak` reply is one fixed string today).
+  - **One switch per gateway.** It is an env var, not policy: it cannot be turned on per app or
+    per baseline, and the control plane cannot see a gateway that *should* have it and does not.
+    No catalog capability claims it, so nothing flips to `proxy_enforced` because of it.
+  - **`e2e-gateway.sh` and compose do not turn it on**, so the 9/9 run in §0 says nothing about
+    it; `scripts/demo-response-guard.sh` (18 checks, no Docker) is its end-to-end proof.
 ---
 
 ## §4 Cost & usage drill-down

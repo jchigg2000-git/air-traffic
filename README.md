@@ -115,7 +115,7 @@ a seed-only control as "enforced."
 | `GET /api/cost/facets` | per-vendor cost drill-down facets — backs the **Cost & Usage Explorer** screen |
 | `POST /api/gateway/leaks` · `/enforcement` | gateway pushes per-request redaction metadata + enforcement heartbeats up the spine |
 | `GET /api/gateway/patterns` · `/status` | active pattern pack (the gateway pulls it) · gateway liveness for the UI |
-| `GET /api/gateway/requests` | per-request proxy traffic, newest first — backs the **Gateway Traffic** screen. Metadata only (types, field paths, offsets, counts, tokens); never a value, never a dollar figure |
+| `GET /api/gateway/requests` | per-request proxy traffic, newest first — backs the **Gateway Traffic** screen. Metadata only (types, field paths, offsets, counts, tokens); never a value, never a dollar figure. From a gateway running the response guard each row also carries `response_guard` / `response_action` / `response_redactions` — what was found in the vendor's reply |
 | `GET/POST /api/harness/runs` · `GET /runs/{id}` · `POST /sample` · `GET /ratchet` · `/corpus` · `GET/POST /proposals[/{id}/approve\|reject]` | flywheel harness — **503s without the harness engine** (`requireHarness`). `POST /proposals` authors an owner proposal (the flywheel infers additions from harness misses; it has no ground truth for real traffic, so retiring a false positive is a human call) |
 | `GET/POST /api/apps` · `GET/PATCH /api/apps/{id}` · `GET/POST /api/apps/{id}/keys` · `DELETE /api/keys/{kid}` | keystore admin — loopback **or** `AIRTRAFFIC_ADMIN_KEY`; wrapped by `scripts/keystore.sh` |
 | `GET /api/gateway/keys` | the keystore snapshot a gateway pulls (digests, never secrets) — spine-key gated |
@@ -152,8 +152,8 @@ internal/model           domain types + ops-observation-batch/v1 contract
 
 # Phase 3 — inference gateway (data plane) + flywheel harness
 cmd/air-traffic-gateway  the inline redaction-proxy binary (port 8125)
-internal/gateway         proxy · adapter_anthropic · adapter_openai · stream · spine_emit
-                         · spine_pull · metrics · audit
+internal/gateway         proxy · adapter_anthropic · adapter_openai · stream · respguard
+                         · spine_emit · spine_pull · metrics · audit
                          + config · credbroker · detect · redact
 internal/harness         gen · runner · streamscan · persist · sample · probe · flywheel · score
 ```
@@ -209,8 +209,9 @@ PII/PHI inline (RE2 regex floor + self-hosted [Presidio](https://microsoft.githu
 sidecar), applies `mask`/`block`/detect-only per the pulled policy baseline, and reports back
 up the spine (observations, leak metadata, enforcement heartbeats → `proxy_enforced` flips
 truthfully, staleness raises drift). Both routes run the same pipeline behind a `dialect`
-descriptor, so a policy or detector change lands on both at once. Request-side only: responses
-are relayed byte-faithfully (response-side enforcement is G4, deferred).
+descriptor, so a policy or detector change lands on both at once. Replies are relayed
+byte-faithfully by default; the opt-in **response guard** (`GATEWAY_RESPONSE_GUARD=on`, below)
+puts them through the same action, including values split across streamed deltas.
 Design: `docs/inference-gateway-design.md`; sequencing:
 `docs/inference-gateway-build-plan.md`; what shipped vs deferred:
 `docs/plans/phase-3-inference-gateway.md` + `docs/plans/TODO-gateway-deferred.md`.
@@ -382,6 +383,102 @@ recognizes **nothing** unstructured. `PERSON_NAME` and `ADDRESS` are the NER tie
 undetected here. Expect recall well below the numbers above, which are measured with
 `GATEWAY_DETECTORS=regex,presidio`. Use this path to see the mechanism; use compose to measure it.
 
+### The other direction: the response guard
+
+Everything above keeps a caller's PII away from the vendor. It does nothing about PII the *vendor*
+sends back — a record a tool fetched, a document the model quoted, something it memorized — and
+that reply usually arrives as a stream, a few characters per event. A value split across SSE
+deltas (`"N 078"`, `"-05-1"`, `"120, "`) is in no single event, so a filter that scans events sees
+nothing to catch. `GATEWAY_RESPONSE_GUARD=on` handles that case, and one command proves it:
+
+```bash
+./scripts/demo-response-guard.sh    # no Docker, no Presidio; ~15 s; stops what it starts
+```
+
+It builds both binaries, boots a control plane and three gateways on free ports (guard off, guard
+on under `mask`, guard on under `block`), and sends each the *same* clean request. The mock model
+answers with a synthetic customer record the prompt never contained, cut into 5-byte deltas:
+
+```
+guard OFF  (the relay as it has always been: byte-faithful)
+  deltas as received : 'Here ' 'is th' 'e rec' 'ord o' 'n fil' 'e. SS' 'N 078' '-05-1' '120, ' …
+  what the caller saw: Here is the record on file. SSN 078-05-1120, card 4111 1111 1111 1111, email dana.reyes@example.org, phone 415-555-0132. Reference order ORD-123-45-6789 when you call.
+
+guard ON, action mask
+  deltas as received : 'H' 'ere i' 's the' ' reco' 'rd on' ' file' '. SSN' ' ' '[SSN], c' …
+  the cost           : the first 12 deltas arrived empty while the holdback filled
+  what the caller saw: Here is the record on file. SSN [SSN], card [CREDIT_CARD], email [EMAIL], phone [PHONE]. Reference order ORD-123-45-6789 when you call.
+
+guard ON, action block
+  what the caller saw: Here is the record on file. SSN   ⟂ response blocked by gateway policy: detected SSN×1
+  last event         : error
+```
+
+Then it checks what each caller actually received — the same behavioral standard as the request
+side, with the caller as the far end: the leak is real with the guard off, no single event carried
+a whole value, nothing planted gets through with it on, the order-number lookalike
+`ORD-123-45-6789` is untouched, and the control plane's copy of all this holds types and offsets
+(`SSN@content[0].text[32:43]`) and no value.
+
+![Gateway Traffic with the response guard on: a ↩ chip per row says what was done to the vendor's
+reply — block, mask, or scanned clean — beside the request's own verdict; a row from a gateway
+without the guard carries no mark](docs/images/gateway-traffic-response-guard.png)
+
+**How it works.** The guard never scans a delta. It reassembles each text block into a sliding
+window, rescans the window as every delta arrives, and releases only text that has aged out of a
+**holdback** (`GATEWAY_RESPONSE_HOLDBACK_BYTES`, default 64, range 48–4096). It never releases
+through a detected span, so a match still growing at the tail — or one that later text overrules,
+as `123-45-6789` is by a following `-0042` — waits whole. It keeps a tail of already-released
+text as left context, so `ORD-` still disqualifies the digits after it once it has gone out. The
+test for all of this is a single equality: across delta sizes from 1 to 400 bytes, the stream the
+caller reassembles must equal the mask of the complete reply
+(`TestResponseGuardMasksValuesSplitAcrossStreamDeltas`, `internal/gateway/respguard_test.go`).
+
+**What it does to the wire.** Events that carry no guarded text pass byte-for-byte. A text delta
+is re-encoded with only its text replaced, one out for one in, plus one closing delta per text
+block that releases the held tail. The reply follows the action the *request* resolved to, so
+per-app baselines apply in both directions: `mask` rewrites, `detect` reports and touches nothing,
+and `block` ends a stream with the dialect's own in-band error (`event: error` / an `error` chunk
+then `[DONE]`) or answers an unstreamed reply with `422` — not a `5xx`, so SDKs do not auto-retry
+into the same refusal. Either way the vendor has already billed the tokens, and the report keeps
+the counts the gateway saw before it stopped. A `2xx` reply the guard cannot read (not JSON, still compressed, over 4 MB, or a stream event
+over 1 MB) is refused under `GATEWAY_FAIL_MODE=closed` and relayed *flagged* under `open`; it is
+never waved through silently.
+
+**What it costs, and what it does not cover** — stated here rather than discovered:
+
+- **Latency is the holdback.** Streamed text reaches the caller 64 bytes behind the vendor, and the
+  first deltas of a block arrive empty while it fills. The detector's own time is reported per
+  request (`response_added_latency_ms`) and is not the cost that matters.
+- **The guarantee has a length.** A value the detectors recognize and no longer than the holdback
+  is masked before one byte of it is sent. A longer one (a custom pattern-pack rule, a pathological
+  address) can have its head released before the match completes; the remainder is still masked
+  and reported.
+- **In-process detectors only**: the regex tier (the eight structured types above plus approved
+  regex pack rules), its type guards, and the allow list. **No NER on replies** — a sidecar call
+  per delta is not a latency a stream survives, and running it only on unstreamed replies would
+  make coverage depend on a flag the caller sets. Names and addresses in a reply go through. The
+  gateway refuses to boot with the guard on and no `regex` in `GATEWAY_DETECTORS`.
+- **Text only.** Tool-call argument deltas (`input_json_delta`, `tool_calls[].function.arguments`)
+  are partial JSON documents and are relayed as they come — masking a bare number inside one would
+  corrupt the call the caller is about to parse — as are `thinking` / `reasoning` deltas. OpenAI
+  `logprobs` are *removed* beside a guarded reply, because they restate the masked text token by
+  token.
+- **A blocked stream is cut, not recalled.** Text delivered before the detection stays delivered.
+- **Off by default, and it claims nothing in the catalog.** The heartbeat reports
+  `response_guard` and `response_holdback_bytes`, and `/api/gateway/status` shows them, but no
+  capability flips to `proxy_enforced` on the strength of it.
+
+To see it by hand, add `GATEWAY_RESPONSE_GUARD=on` to the gateway in the 60-second path above and
+ask the mock model to leak (`X-Harness-Leak` and `X-Harness-Straddle` are the synthetic upstream's
+controls, `internal/synthetic/inference.go`; the gateway forwards them like any other header):
+
+```bash
+curl -sN 127.0.0.1:8125/v1/messages -H 'x-api-key: gwk-demo' -H 'content-type: application/json' \
+  -H 'X-Harness-Leak: on' -H 'X-Harness-Straddle: on' \
+  -d '{"model":"claude-3-5-sonnet","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"Pull up the customer record."}]}'
+```
+
 Rules come in four kinds. Three of them **add** enforcement (`regex`, `deny_list`) or gate it by
 score (`threshold`); `allow_list` is the only one that **removes** a detection, and it exists
 because a score gate cannot tell a false positive from a real hit — Presidio's spaCy layer returns
@@ -404,6 +501,11 @@ counts toward `gw_errors` / `gw_error_rate`. Rejected gateway keys are the one e
 count toward `gw_auth_failures` but never write a row, so an unauthenticated caller cannot flood the
 report ring. The `gw_*` aggregates are kept per route and carry a `route` dimension (the vendor
 field is that same route label), so Anthropic-route and OpenAI-route traffic are never summed.
+A `↩` on a row is the reply's half, from a gateway running the response guard: what it found in the
+vendor's answer and whether it masked it, cut the stream, or only reported it (`↩ clean` when it
+scanned and found nothing). No `↩` means that reply was relayed unscanned, and the page says so
+rather than showing a zero. Reply detections are counted apart from request redactions
+(`gw_response_redactions`) and never summed with them.
 
 **Pointing real clients at it.** Claude Code speaks the Anthropic route as-is:
 

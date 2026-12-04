@@ -462,3 +462,52 @@ like a raw vendor key is refused with a message that never echoes it. The helper
 **`.devlauncher.json` stays tracked.** It is the owner's cross-repo launcher-registration
 convention (the descriptor travels with the app), not machine-local cruft; `CONTRIBUTING.md` now
 says so for a public reader.
+
+## 2026-12-03 — Response guard: a holdback window, in-process detectors only, opt-in
+
+`CLAUDE-ORIGIN` — built and decided in an unattended session; none of this was put to the owner.
+Supersede freely. Shipped as `GATEWAY_RESPONSE_GUARD` (`internal/gateway/respguard.go`,
+`ROADMAP.md` GATEWAY-8).
+
+**It is the synchronous half of G4, not the async monitor.** The design named two response-side
+mechanisms: an off-path monitor that never delays the stream, and "a synchronous response guard
+only if you must stop model-generated PII from reaching the caller" (design §5 step 9). Only the
+second can make the caller-side claim, so that is what was built; the monitor stays deferred.
+
+**A sliding window with a holdback, not sentence buffering and not per-delta scanning.**
+Per-delta scanning is the thing that does not work — a value split across deltas is in none of
+them. Buffering to a sentence or block boundary works but costs unbounded time-to-first-token.
+The window releases text once it is `holdback` bytes old and never through a detected span, which
+gives a guarantee with a length (any detectable value ≤ the holdback) for a latency with the same
+length. 64 bytes by default because the longest built-in structured type (IBAN, 34) fits with room
+for the context a guard needs; the floor is 48 for the same reason. **Rejected:** releasing
+"safe-looking" text early (digits withheld, letters released) — it leaks the shape of the reply's
+timing and breaks on the first custom rule.
+
+**In-process detectors only, on streamed and unstreamed replies alike.** A sidecar call per delta
+is not survivable. Running Presidio on unstreamed replies only was the tempting half-measure and
+was **rejected**: coverage would then depend on whether the caller set `stream: true`, which is
+the caller's choice — a filter the filtered party can switch tiers on is not a control. The
+gateway refuses to boot with the guard on and no `regex` in the chain rather than report a guard
+that scans nothing.
+
+**The reply follows the request's resolved action.** No second knob (`mask` in, `block` out, per
+direction). One posture per app is the keystore's model, and a second axis doubles the states the
+heartbeat has to be honest about. **Consequence worth knowing:** under a `block` baseline a reply
+containing any detected value is refused after the vendor has billed it.
+
+**A refused unstreamed reply is `422`, not `5xx`.** Both vendor SDKs retry `5xx` and `429`
+automatically; the retry would be billed and refused again. `400` is already the request-side
+block, and a caller should be able to tell which direction was refused.
+
+**Unreadable is not clean.** A 2xx reply the guard cannot parse is `response_unguardable` and
+obeys `GATEWAY_FAIL_MODE` — refused when closed, relayed and flagged when open — the same rule the
+request side applies to a detector outage, for the same reason.
+
+**OpenAI `logprobs` are dropped beside a guarded reply.** They restate the text token by token;
+relaying them next to `[SSN]` hands the SSN back. This is the one place the guard removes a field
+it did not scan.
+
+**No catalog capability, no `proxy_enforced` claim.** The heartbeat reports that the guard is on
+and how much it holds back. Whether "response redaction" is a capability the control plane should
+track per vendor is a product question (it has the same shape as PIVOT-4) and was left alone.

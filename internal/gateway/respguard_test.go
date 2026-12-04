@@ -454,3 +454,47 @@ func TestResponseGuardOpenAIStream(t *testing.T) {
 		t.Errorf("report = %+v", a)
 	}
 }
+
+// A stream that arrives still compressed cannot be scanned. It is refused
+// before a byte is written under fail-closed, and relayed flagged under
+// fail-open — never held waiting for an event boundary that will not come.
+func TestResponseGuardUnreadableStream(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Header.Get("Accept-Encoding") != "gzip" {
+			t.Errorf("guarded request forwarded the caller's Accept-Encoding: %q", r.Header.Get("Accept-Encoding"))
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Content-Encoding", "br")
+		_, _ = io.WriteString(w, "\x1b\x03not-really-brotli")
+	}))
+	defer upstream.Close()
+
+	for _, mode := range []string{"closed", "open"} {
+		t.Setenv("GATEWAY_FAIL_MODE", mode)
+		gw := guardedGateway(t, upstream.URL, "mask", discardLogger())
+		srv := httptest.NewServer(gw.Routes())
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/messages", strings.NewReader(cleanStreamRequest))
+		req.Header.Set("Authorization", "Bearer "+testClientKey)
+		req.Header.Set("Accept-Encoding", "br")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		srv.Close()
+
+		a := gw.audits.drain()[0]
+		if a.ResponseGuard != model.ResponseUnguardable {
+			t.Errorf("fail-%s: response_guard = %q", mode, a.ResponseGuard)
+		}
+		wantStatus, wantErr := http.StatusBadGateway, model.GatewayErrResponseUnguardable
+		if mode == "open" {
+			wantStatus, wantErr = http.StatusOK, ""
+		}
+		if resp.StatusCode != wantStatus || a.Error != wantErr {
+			t.Errorf("fail-%s: status %d, error %q", mode, resp.StatusCode, a.Error)
+		}
+	}
+}

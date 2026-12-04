@@ -51,7 +51,8 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Info("air-traffic-gateway listening", "addr", cfg.ListenAddr, "detectors", cfg.Detectors, "fail_mode", cfg.FailMode)
+		log.Info("air-traffic-gateway listening", "addr", cfg.ListenAddr, "detectors", cfg.Detectors, "fail_mode", cfg.FailMode,
+			"response_guard", cfg.ResponseGuard, "response_holdback_bytes", cfg.ResponseHoldback)
 		errCh <- httpServer.ListenAndServe()
 	}()
 

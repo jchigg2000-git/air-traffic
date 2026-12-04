@@ -377,6 +377,19 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request, d dialect)
 	if guard == nil || resp.StatusCode < 200 || resp.StatusCode > 299 {
 		guard = nil
 	}
+	if guard != nil && audit.Stream && encoded(resp.Header) {
+		// A stream the guard cannot read. Decided here, before a byte is
+		// written, because a guard waiting for an event boundary inside
+		// compressed bytes would simply stall the caller.
+		audit.ResponseGuard = model.ResponseUnguardable
+		if s.cfg.FailMode == "closed" {
+			audit.UpstreamStatus = 0
+			answer(http.StatusBadGateway, model.GatewayErrResponseUnguardable, "api_error",
+				"response guard could not read the upstream reply and GATEWAY_FAIL_MODE=closed")
+			return
+		}
+		guard = nil // fail-open: relayed as it came, and the report says so
+	}
 	if guard != nil && !audit.Stream {
 		// An unstreamed reply is decided whole — relayed, masked or refused —
 		// so nothing is written until it has been scanned.
