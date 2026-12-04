@@ -73,7 +73,7 @@ budget) · Appendix
 > - **The response guard is opt-in and narrower than the request filter — §3 GATEWAY-8 lists what
 >   it does not do.** With `GATEWAY_RESPONSE_GUARD` unset (the default, and what compose runs)
 >   replies still relay byte-faithfully and nothing scans them. With it on: in-process detectors
->   only (no NER on replies), text fields only, a 64-byte holdback. G4's *async monitor* half
+>   only (no NER on replies), text fields and Anthropic tool input only, a 64-byte holdback. G4's *async monitor* half
 >   (capture buffer, dual tee) is still not built. It has only ever run against the synthetic
 >   upstream and httptest stubs — **never against a real vendor stream.**
 > - **Nine vendors have no dedicated fixture** (M365 Copilot, Databricks, Perplexity, Cohere,
@@ -201,14 +201,12 @@ budget) · Appendix
   - **No NER on replies.** In-process detectors only, so `PERSON_NAME` / `ADDRESS` in a reply go
     through. Doing it needs sentence-boundary buffering and a per-window sidecar budget — a
     time-to-first-token decision, which is an owner call.
-  - **Tool-call arguments and reasoning deltas are unguarded** (`input_json_delta`,
-    `tool_calls[].function.arguments`, `thinking` / `reasoning`). Guarding arguments means
-    buffering the whole call and walking its string leaves, as the request side does.
-  - **A value split around a non-text block goes through.** Consecutive text blocks are scanned as
-    one text (2026-12-04), but a tool-call or thinking block ends the run, so `SSN 900-12-`, a
-    tool call, then `3456` is in neither run (pinned by `TestResponseGuardRunEndsAtToolBlock`).
-    Joining across it would mean holding the tool block's events, input JSON included, until the
-    next text arrives.
+  - **OpenAI tool-call arguments and reasoning deltas are unguarded**
+    (`tool_calls[].function.arguments`, `thinking` / `reasoning`). Anthropic tool input is guarded
+    (2026-12-04: held to the block's stop, walked leaf by leaf); doing the same for OpenAI means
+    holding a choice's chunks while a call's arguments arrive, and those chunks can carry content
+    too. Leaves are scanned apart, so a value split across two leaves, or between text and a tool's
+    input, is not joined.
   - **Server-tool result blocks are unguarded.** Anthropic's docs describe a `web_fetch_tool_result`
     whose content carries the fetched page as a `document` block, relayed in one
     `content_block_start`; nothing scans it. Citations quoting such a page are scanned (their

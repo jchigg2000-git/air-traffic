@@ -447,8 +447,9 @@ func TestResponseGuardMasksCitedText(t *testing.T) {
 
 // anthropicBlocksSSE renders an Anthropic stream with one text block per
 // entry of blocks, each cut every chunk bytes (an empty block gets one empty
-// delta), and a ping between blocks. An entry starting with "tool:" is a
-// tool_use block instead.
+// delta), and a ping between blocks. An entry "tool:NAME" is a tool_use block
+// instead, with input {"q":"x"}; "tool:NAME:JSON" gives it that input, cut
+// every chunk bytes with a ping after each input delta.
 func anthropicBlocksSSE(blocks []string, chunk int) string {
 	var b strings.Builder
 	ev := func(name string, payload any) {
@@ -457,11 +458,19 @@ func anthropicBlocksSSE(blocks []string, chunk int) string {
 	}
 	ev("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_1"}})
 	for i, text := range blocks {
-		if name, ok := strings.CutPrefix(text, "tool:"); ok {
+		if spec, ok := strings.CutPrefix(text, "tool:"); ok {
+			name, input, custom := strings.Cut(spec, ":")
 			ev("content_block_start", map[string]any{"type": "content_block_start", "index": i,
 				"content_block": map[string]any{"type": "tool_use", "id": "toolu_1", "name": name, "input": map[string]any{}}})
-			ev("content_block_delta", map[string]any{"type": "content_block_delta", "index": i,
-				"delta": map[string]any{"type": "input_json_delta", "partial_json": `{"q":"x"}`}})
+			if !custom {
+				ev("content_block_delta", map[string]any{"type": "content_block_delta", "index": i,
+					"delta": map[string]any{"type": "input_json_delta", "partial_json": `{"q":"x"}`}})
+			}
+			for j := 0; custom && j < len(input); j += chunk {
+				ev("content_block_delta", map[string]any{"type": "content_block_delta", "index": i,
+					"delta": map[string]any{"type": "input_json_delta", "partial_json": input[j:min(j+chunk, len(input))]}})
+				ev("ping", map[string]any{"type": "ping"})
+			}
 			ev("content_block_stop", map[string]any{"type": "content_block_stop", "index": i})
 			continue
 		}
@@ -647,14 +656,197 @@ func TestResponseGuardSplitAcrossBlocksBlockAndDetect(t *testing.T) {
 	}
 }
 
-// A run of text ends at a block of another type: the tool block's events are
-// not held behind the text, and text either side of it is scanned apart.
-// KNOWN GAP, pinned: a value split around a tool block goes through.
-func TestResponseGuardRunEndsAtToolBlock(t *testing.T) {
-	raw, g := guardAnthropicStream(actionMask, anthropicBlocksSSE([]string{"SSN 900-12-", "tool:lookup", "3456 on file."}, 3), 9)
+// sseEvents splits a stream into its events, terminators kept.
+func sseEvents(raw string) []string {
+	var out []string
+	for _, ev := range strings.SplitAfter(raw, "\n\n") {
+		if strings.TrimSpace(ev) != "" {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// withoutTextDeltas drops the text deltas from a stream's events, leaving
+// the events the guard must relay byte for byte and in order when it masks
+// no tool input.
+func withoutTextDeltas(raw string) []string {
+	var out []string
+	for _, ev := range sseEvents(raw) {
+		if !strings.Contains(ev, `"type":"text_delta"`) {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// anthropicToolInputs joins each block's input_json_delta fragments, as a
+// client does before parsing the call.
+func anthropicToolInputs(t *testing.T, raw string) map[int]string {
+	t.Helper()
+	inputs := map[int]string{}
+	for _, ev := range sseEvents(raw) {
+		_, data, _ := strings.Cut(ev, "data: ")
+		var e struct {
+			Index int `json:"index"`
+			Delta struct {
+				Type        string `json:"type"`
+				PartialJSON string `json:"partial_json"`
+			} `json:"delta"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(data)), &e); err != nil {
+			t.Fatalf("malformed event %q: %v", ev, err)
+		}
+		if e.Delta.Type == "input_json_delta" {
+			inputs[e.Index] += e.Delta.PartialJSON
+		}
+	}
+	return inputs
+}
+
+// The regression test for a value split around a tool call. "SSN 900-12-",
+// a tool_use block, then "3456": neither text block holds anything a detector
+// recognizes. The text either side of the call is scanned as the one text a
+// client shows, and the caller still gets every other event the vendor sent,
+// byte for byte and in the vendor's order — the tool call included.
+func TestResponseGuardValueSplitAroundToolBlock(t *testing.T) {
+	stream := anthropicBlocksSSE([]string{"SSN 900-12-", "tool:lookup", "3456 on file."}, 3)
+	raw, g := guardAnthropicStream(actionMask, stream, 9)
 	texts := anthropicFraming(t, raw)
-	if joinBlocks(texts) != "SSN 900-12-3456 on file." || len(g.redactions) != 0 {
-		t.Errorf("a value split around a tool block is now caught (%v): update README and ROADMAP GATEWAY-8", texts)
+	if got := joinBlocks(texts); got != "SSN [SSN] on file." {
+		t.Errorf("text = %q (blocks %v)", got, texts)
+	}
+	if strings.Contains(raw, "900-12-") || strings.Contains(raw, "3456") {
+		t.Errorf("part of the split SSN reached the caller: %s", raw)
+	}
+	if got, want := withoutTextDeltas(raw), withoutTextDeltas(stream); strings.Join(got, "") != strings.Join(want, "") {
+		t.Errorf("events other than text deltas changed or moved:\n got: %q\nwant: %q", got, want)
+	}
+	if len(g.redactions) != 2 || g.redactions[0].Path != "content[0].text" || g.redactions[1].Path != "content[2].text" {
+		t.Errorf("redactions = %+v", g.redactions)
+	}
+
+	// Unstreamed, the same reply masks the same way.
+	doc, _ := decodeObject([]byte(`{"content":[{"type":"text","text":"SSN 900-12-"},` +
+		`{"type":"tool_use","id":"t","name":"lookup","input":{"q":"x"}},{"type":"text","text":"3456 on file."}]}`))
+	ug := &responseGuard{chain: &detect.Chain{Detectors: []detect.Detector{detect.NewRegex()}},
+		action: actionMask, holdback: 64, channels: map[string]*textChannel{}}
+	anthropicGuardJSON(ug, doc)
+	blocks := doc["content"].([]any)
+	if got := blocks[0].(map[string]any)["text"].(string) + blocks[2].(map[string]any)["text"].(string); got != "SSN [SSN] on file." {
+		t.Errorf("unstreamed text = %q", got)
+	}
+}
+
+// A tool call's input is scanned too: it is held until the block stops, then
+// walked leaf by leaf. A value split across input deltas is masked in a valid
+// input; under block nothing of the input goes out; under detect the stream
+// is the vendor's and the value is reported under the leaf's path.
+func TestResponseGuardToolInput(t *testing.T) {
+	input := `{"customer":{"ssn":"900-12-3456","note":"order ORD-123-45-6789"},"ids":[1,2]}`
+	stream := anthropicBlocksSSE([]string{"Looking that up.", "tool:lookup:" + input}, 5)
+
+	raw, g := guardAnthropicStream(actionMask, stream, 13)
+	anthropicFraming(t, raw)
+	if strings.Contains(raw, "900-12-3456") || strings.Contains(raw, `900-1`) {
+		t.Errorf("tool input value reached the caller: %s", raw)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(anthropicToolInputs(t, raw)[1]), &got); err != nil {
+		t.Fatalf("masked tool input is not JSON: %v", err)
+	}
+	cust := got["customer"].(map[string]any)
+	if cust["ssn"] != "[SSN]" || cust["note"] != "order ORD-123-45-6789" || len(got["ids"].([]any)) != 2 {
+		t.Errorf("masked input = %v", got)
+	}
+	if len(g.redactions) != 1 || g.redactions[0].Path != "content[1].input.customer.ssn" {
+		t.Errorf("redactions = %+v", g.redactions)
+	}
+
+	raw, g = guardAnthropicStream(actionBlock, stream, 13)
+	if strings.Contains(raw, "input_json_delta") || !strings.Contains(raw, "response blocked by gateway policy") || !g.blocked {
+		t.Errorf("block: %s", raw)
+	}
+
+	raw, g = guardAnthropicStream(actionDetect, stream, 13)
+	if raw != stream || len(g.redactions) != 1 {
+		t.Errorf("detect altered the stream or missed the value: %d redactions", len(g.redactions))
+	}
+
+	// Nothing to mask: the input deltas, and the pings between them, go out
+	// as the vendor sent them.
+	clean := anthropicBlocksSSE([]string{"Looking that up.", `tool:lookup:{"q":"weather in Topeka"}`}, 4)
+	raw, _ = guardAnthropicStream(actionMask, clean, 7)
+	if strings.Join(withoutTextDeltas(raw), "") != strings.Join(withoutTextDeltas(clean), "") {
+		t.Errorf("a clean tool call was rewritten:\n%s", raw)
+	}
+
+	// Unstreamed, the same input masks the same way under the same path.
+	doc, _ := decodeObject([]byte(`{"content":[{"type":"tool_use","id":"t","name":"lookup","input":` + input + `}]}`))
+	ug := &responseGuard{chain: &detect.Chain{Detectors: []detect.Detector{detect.NewRegex()}},
+		action: actionMask, holdback: 64, channels: map[string]*textChannel{}}
+	if !anthropicGuardJSON(ug, doc) || len(ug.redactions) != 1 || ug.redactions[0].Path != "content[0].input.customer.ssn" {
+		t.Errorf("unstreamed tool input: redactions %+v", ug.redactions)
+	}
+}
+
+// Wherever a tool call falls in the reply, and however the deltas are cut, the
+// text masks exactly as a scan of the joined text does, the stream keeps the
+// vendor's framing and order, and the unstreamed reply agrees.
+func TestResponseGuardToolBlocksAgreeWithWholeText(t *testing.T) {
+	want := wholeTextMask(leakText)
+	for _, chunk := range []int{1, 7, 64} {
+		for p := 0; p <= len(leakText); p++ {
+			stream := anthropicBlocksSSE([]string{leakText[:p], "tool:lookup", leakText[p:]}, chunk)
+			raw, _ := guardAnthropicStream(actionMask, stream, 37)
+			if got := joinBlocks(anthropicFraming(t, raw)); got != want {
+				t.Fatalf("chunk %d, tool at %d:\n got: %q\nwant: %q", chunk, p, got, want)
+			}
+			if strings.Join(withoutTextDeltas(raw), "") != strings.Join(withoutTextDeltas(stream), "") {
+				t.Fatalf("chunk %d, tool at %d: events other than text deltas changed or moved", chunk, p)
+			}
+			for _, v := range leakValues {
+				if strings.Contains(raw, v) {
+					t.Fatalf("chunk %d, tool at %d: %q reached the caller", chunk, p, v)
+				}
+			}
+		}
+	}
+}
+
+// A tool call whose input is more than the guard holds goes out unscanned,
+// and the stream says so: refused under fail-closed, relayed and flagged
+// under fail-open, never waved through as scanned.
+func TestResponseGuardToolInputPastTheCap(t *testing.T) {
+	defer func(was int) { maxHeldEventBytes = was }(maxHeldEventBytes)
+	maxHeldEventBytes = 4 << 10
+	input := `{"blob":"` + strings.Repeat("a", 8<<10) + ` 900-12-3456"}`
+	stream := anthropicBlocksSSE([]string{"Writing the file.", "tool:write:" + input}, 512)
+
+	for _, failClosed := range []bool{true, false} {
+		g := &responseGuard{
+			chain:  &detect.Chain{Detectors: []detect.Detector{detect.NewRegex()}},
+			action: actionMask, holdback: 64, channels: map[string]*textChannel{},
+		}
+		sg := &sseGuard{g: g, eg: &anthropicEventGuard{g: g}, failClosed: failClosed}
+		var out []byte
+		for _, ev := range sseEvents(stream) {
+			out = append(out, sg.feed([]byte(ev))...)
+		}
+		out = append(out, sg.end()...)
+		if !sg.unguardable {
+			t.Errorf("failClosed=%v: an unscanned tool input did not mark the reply unguardable", failClosed)
+		}
+		if failClosed {
+			if strings.Contains(string(out), "900-12-3456") || !strings.Contains(string(out), "GATEWAY_FAIL_MODE=closed") {
+				t.Errorf("fail-closed relayed the unscanned input: %.200s", out)
+			}
+			continue
+		}
+		anthropicFraming(t, string(out))
+		if anthropicToolInputs(t, string(out))[1] != input {
+			t.Errorf("fail-open did not relay the input as sent")
+		}
 	}
 }
 
@@ -702,7 +894,8 @@ func TestResponseGuardHoldIsBounded(t *testing.T) {
 	}
 }
 
-// The unstreamed reply scans consecutive text blocks as one text, too.
+// The unstreamed reply scans its text blocks as one text, too, across a tool
+// call between them.
 func TestResponseGuardUnstreamedSplitAcrossTextBlocks(t *testing.T) {
 	doc, _ := decodeObject([]byte(`{"content":[` +
 		`{"type":"text","text":"The number on file is SSN 900-12-"},` +
@@ -720,8 +913,8 @@ func TestResponseGuardUnstreamedSplitAcrossTextBlocks(t *testing.T) {
 			got = append(got, text)
 		}
 	}
-	want := []string{"The number on file is SSN [SSN]", ", per the intake form. Call 415-555-", "0132 later."}
-	if strings.Join(got, "|") != strings.Join(want, "|") || len(g.redactions) != 2 {
+	want := []string{"The number on file is SSN [SSN]", ", per the intake form. Call [PHONE]", " later."}
+	if strings.Join(got, "|") != strings.Join(want, "|") || len(g.redactions) != 4 {
 		t.Errorf("blocks = %q, redactions = %+v", got, g.redactions)
 	}
 }

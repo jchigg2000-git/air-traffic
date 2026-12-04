@@ -437,17 +437,29 @@ delta sizes from 1 to 400 bytes, the stream the caller reassembles must equal th
 complete reply (`TestResponseGuardMasksValuesSplitAcrossStreamDeltas` and
 `TestResponseGuardWindowAgreesWithWholeText`, `internal/gateway/respguard_test.go`).
 
-Consecutive Anthropic text blocks share one window. A client shows them as one text, and
-citations split a reply into blocks mid-sentence, so `SSN 900-12-` can end one block and `3456`
-start the next. A block's stop therefore does not release its tail: the tail waits for the next
-block's text, and the stop, with every event after it, waits behind the tail, so the caller still
-gets the vendor's events in the vendor's order. The placeholder goes where the value began and the
-rest of the value is removed from the next block; the report carries one entry per block, each
-located in its own block. A block of another type (a tool call, thinking), `message_delta` or the
-end of the message closes the run, and so does holding more than 4 MB of events behind a tail (a
-vendor that never sends the next block's text). Same equality, wherever the block boundaries fall
-(`TestResponseGuardTextBlocksAgreeWithWholeText`). Unstreamed replies join their consecutive text
-blocks the same way.
+All of an Anthropic reply's text blocks share one window. A client shows them as one text,
+citations split a reply into blocks mid-sentence, and a tool call can sit in the middle, so
+`SSN 900-12-` can end one block and `3456` start the next text block, with or without a tool call
+between them. A block's stop therefore does not release its tail: the tail waits for the next text
+block's text, and the stop, with every event after it (a whole tool call or thinking block
+included), waits behind the tail, so the caller still gets the vendor's events in the vendor's
+order. The placeholder goes where the value began and the rest of the value is removed from the
+next text block; the report carries one entry per block, each located in its own block.
+`message_delta` or the end of the message closes the run, and so does holding more than 4 MB of
+events behind a tail (a vendor that never sends the next block's text). Same equality, wherever
+the block boundaries and tool calls fall (`TestResponseGuardTextBlocksAgreeWithWholeText`,
+`TestResponseGuardToolBlocksAgreeWithWholeText`). Unstreamed replies join their text blocks the
+same way.
+
+A tool call's input is scanned too. Its `input_json_delta` events are partial JSON, so they are
+held until the block stops, and the joined input is then walked leaf by leaf, every string value
+scanned whole, as the request side walks `tool_use.input`. Nothing found: the vendor's deltas go out
+as they came. A value masked: one delta carrying the whole masked input (re-encoded, keys sorted)
+goes out in the first delta's place, and the report names the leaf
+(`content[1].input.customer.ssn`). Input that does not parse is scanned as one text. A call whose
+input alone is more than 4 MB goes out unscanned, and the reply is marked unguardable like an
+oversized event. The cost: a tool call reaches the caller when its block stops, and, after text,
+not before the next text block's first holdback.
 
 **What it does to the wire.** Events that carry no guarded text pass byte-for-byte. A text delta
 is re-encoded with only its text replaced, one out for one in, plus one closing delta per text
@@ -458,7 +470,7 @@ and `block` ends a stream with the dialect's own in-band error (`event: error` /
 then `[DONE]`) or answers an unstreamed reply with `422` — not a `5xx`, so SDKs do not auto-retry
 into the same refusal. Either way the vendor has already billed the tokens, and the report keeps
 the counts the gateway saw before it stopped. A `2xx` reply the guard cannot read (not JSON, still compressed, over 4 MB, or a stream event
-over 1 MB) is refused under `GATEWAY_FAIL_MODE=closed` and relayed *flagged* under `open`; it is
+over 1 MB, or a streamed tool input over 4 MB) is refused under `GATEWAY_FAIL_MODE=closed` and relayed *flagged* under `open`; it is
 never waved through silently.
 
 **What it costs, and what it does not cover** — stated here rather than discovered:
@@ -477,15 +489,15 @@ never waved through silently.
   per delta is not a latency a stream survives, and running it only on unstreamed replies would
   make coverage depend on a flag the caller sets. Names and addresses in a reply go through. The
   gateway refuses to boot with the guard on and no `regex` in `GATEWAY_DETECTORS`.
-- **Text only.** Tool-call argument deltas (`input_json_delta`, `tool_calls[].function.arguments`)
-  are partial JSON documents and are relayed as they come — masking a bare number inside one would
-  corrupt the call the caller is about to parse — as are `thinking` / `reasoning` deltas. OpenAI
-  `logprobs` are *removed* beside a guarded reply, because they restate the masked text token by
-  token. Anthropic citations are *scanned*: each `cited_text` (in a `citations_delta`, or a text
-  block's `citations` array) quotes its source verbatim and arrives whole, so it is masked in place
-  and reported under `content[N].citations[M].cited_text`. Server-tool result blocks
-  (`web_fetch_tool_result` and the like) are relayed as they come. A value split *around* a block
-  of another type (text, tool call, text) is not joined, so it goes through.
+- **Text and Anthropic tool input only.** OpenAI tool-call arguments
+  (`tool_calls[].function.arguments`) are relayed as they come, as are `thinking` / `reasoning`
+  deltas. OpenAI `logprobs` are *removed* beside a guarded reply, because they restate the masked
+  text token by token. Anthropic citations are *scanned*: each `cited_text` (in a `citations_delta`,
+  or a text block's `citations` array) quotes its source verbatim and arrives whole, so it is masked
+  in place and reported under `content[N].citations[M].cited_text`. Server-tool result blocks
+  (`web_fetch_tool_result` and the like) are relayed as they come. Tool input leaves are scanned
+  one by one, so a value split across two leaves, or between text and a tool's input, is not
+  joined.
 - **A blocked stream is cut, not recalled.** Text delivered before the detection stays delivered.
 - **Off by default, and it claims nothing in the catalog.** The heartbeat reports
   `response_guard` and `response_holdback_bytes`, and `/api/gateway/status` shows them, but no

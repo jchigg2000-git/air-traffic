@@ -85,6 +85,11 @@ type responseGuard struct {
 	// blocked is set when action is block and a detection became releasable.
 	// From then on nothing more is released.
 	blocked bool
+	// unscanned is set when part of a streamed reply had to go out without
+	// being scanned (a tool call's input larger than the guard will hold).
+	// The stream treats it as unguardable: refused under fail-closed,
+	// relayed and flagged under fail-open.
+	unscanned bool
 }
 
 // textChannel is one reassembled run of reply text: a single field, or, for
@@ -122,6 +127,7 @@ type heldField struct {
 type piece struct {
 	path  string
 	index int
+	field *heldField
 	text  string
 	// done: the field has ended and every byte of it has been released, so
 	// whatever the vendor sent after it may go out now.
@@ -371,7 +377,7 @@ func (ch *textChannel) split(window string, base, cut int, apply []detect.Span, 
 
 		done := settled && f.ended && f.held == 0
 		if n > 0 || done {
-			pieces = append(pieces, piece{path: f.path, index: f.index, text: text, done: done})
+			pieces = append(pieces, piece{path: f.path, index: f.index, field: f, text: text, done: done})
 		}
 		if !done {
 			settled = false
@@ -535,8 +541,10 @@ func encoded(h http.Header) bool {
 	return enc != "" && enc != "identity"
 }
 
-// anthropicGuardJSON scans each run of consecutive text blocks as one text,
-// as the stream guard does (see textChannel), so the two paths agree.
+// anthropicGuardJSON scans the reply's text blocks as one text, as the stream
+// guard does (see textChannel and anthropicEventGuard), so the two paths
+// agree: a block of another type between two text blocks does not split the
+// text. A tool call's input is scanned leaf by leaf (guardJSONLeaves).
 func anthropicGuardJSON(g *responseGuard, doc map[string]any) (changed bool) {
 	blocks, _ := doc["content"].([]any)
 	texts := map[int]map[string]any{} // block index -> the text block
@@ -548,8 +556,16 @@ func anthropicGuardJSON(g *responseGuard, doc map[string]any) (changed bool) {
 	}
 	for i, b := range blocks {
 		bm, ok := b.(map[string]any)
-		if !ok || bm["type"] != "text" {
-			collect(g.flushPieces(anthropicTextRun)) // a run ends at any other block
+		if !ok {
+			continue
+		}
+		if bm["type"] != "text" {
+			if in, ok := bm["input"]; ok {
+				if v, c := guardJSONLeaves(g, in, anthropicInputPath(i)); c {
+					bm["input"] = v
+					changed = true
+				}
+			}
 			continue
 		}
 		if text, ok := bm["text"].(string); ok {
@@ -573,8 +589,69 @@ func anthropicGuardJSON(g *responseGuard, doc map[string]any) (changed bool) {
 	return changed
 }
 
-// anthropicTextRun keys the one channel a run of Anthropic text blocks shares.
+// anthropicTextRun keys the one channel a reply's Anthropic text blocks share.
 const anthropicTextRun = "content[].text"
+
+// guardJSONLeaves scans every string leaf of a decoded JSON value — a tool
+// call's input — as one whole text each, reported under path plus the leaf's
+// key path. It returns the value with its leaves masked (when masking) and
+// whether anything changed. Keys are walked in sorted order so the report is
+// the same on every run. Object keys are not scanned, only values, as on the
+// request side (walkJSONStrings). There is no depth limit: the value has
+// already been through the JSON decoder, which has its own.
+func guardJSONLeaves(g *responseGuard, v any, path string) (any, bool) {
+	switch node := v.(type) {
+	case string:
+		out := g.whole(path, node)
+		return out, out != node
+	case map[string]any:
+		keys := make([]string, 0, len(node))
+		for k := range node {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		changed := false
+		for _, k := range keys {
+			if nv, c := guardJSONLeaves(g, node[k], path+"."+k); c {
+				node[k] = nv
+				changed = true
+			}
+		}
+		return node, changed
+	case []any:
+		changed := false
+		for i := range node {
+			if nv, c := guardJSONLeaves(g, node[i], fmt.Sprintf("%s[%d]", path, i)); c {
+				node[i] = nv
+				changed = true
+			}
+		}
+		return node, changed
+	}
+	return v, false
+}
+
+// guardToolInputJSON scans a streamed tool call's input — its input_json_delta
+// fragments joined — and returns the input to send in their place, and
+// whether it differs. Input that parses is walked leaf by leaf, as an
+// unstreamed reply's is; input that does not (a vendor that broke off
+// mid-call) is scanned as one text, so nothing goes out unscanned.
+func guardToolInputJSON(g *responseGuard, index int, raw string) (string, bool) {
+	path := anthropicInputPath(index)
+	if v, ok := decodeValue([]byte(raw)); ok {
+		nv, changed := guardJSONLeaves(g, v, path)
+		if !changed {
+			return raw, false
+		}
+		out, err := encodeValue(nv)
+		if err != nil {
+			return raw, false
+		}
+		return string(out), true
+	}
+	out := g.whole(path, raw)
+	return out, out != raw
+}
 
 // guardCitedText scans one Anthropic citation's cited_text. A citation quotes
 // its source verbatim — a fetched page, a search result, a document — so
@@ -623,7 +700,8 @@ func openAIGuardJSON(g *responseGuard, doc map[string]any) (changed bool) {
 // The path a response redaction is reported under. A streamed reply and an
 // unstreamed one name the same field the same way, so a consumer of the
 // report never needs to know which it was.
-func anthropicTextPath(index int) string { return fmt.Sprintf("content[%d].text", index) }
+func anthropicTextPath(index int) string  { return fmt.Sprintf("content[%d].text", index) }
+func anthropicInputPath(index int) string { return fmt.Sprintf("content[%d].input", index) }
 func anthropicCitationPath(block, n int) string {
 	return fmt.Sprintf("content[%d].citations[%d].cited_text", block, n)
 }
@@ -784,6 +862,15 @@ func (sg *sseGuard) process(raw []byte) []byte {
 		sg.stopped = true
 		return sg.eg.refusal(sg.g.blockMessage())
 	}
+	if sg.g.unscanned && !sg.unguardable {
+		// Part of the reply is about to go out unscanned: the same choice
+		// as an event too large to hold.
+		sg.unguardable = true
+		if sg.failClosed {
+			sg.stopped = true
+			return sg.eg.refusal("response guard could not scan a tool call's input larger than it holds and GATEWAY_FAIL_MODE=closed")
+		}
+	}
 	if sg.g.action == actionDetect {
 		return raw // monitoring: findings are reported, the stream is untouched
 	}
@@ -912,23 +999,35 @@ func (s *Server) relayGuardedStream(w http.ResponseWriter, body io.Reader, d dia
 }
 
 // anthropicEventGuard: text lives in content_block_delta events of type
-// text_delta, one channel per content block index.
+// text_delta; a tool call's input in input_json_delta events.
 //
-// Deliberately not guarded, for the reasons the request walk gives for the
-// same fields: thinking/signature deltas (server-signed) and input_json_delta
-// (a partial JSON document — masking a bare number inside it would corrupt
-// the tool call the caller is about to parse).
+// Deliberately not guarded, for the reason the request walk gives for the
+// same field: thinking/signature deltas (server-signed).
 //
 // Citations are guarded: a citations_delta carries one whole citation whose
 // cited_text quotes the source (see guardCitedText).
 //
-// Consecutive text blocks share one channel (anthropicTextRun), because a
-// client shows them as one text and citations split a reply into blocks
-// mid-sentence. So a text block's stop does not release its tail: the tail
-// waits for the next block's text, and the stop — with every event after it —
-// waits behind the tail, so the caller still sees the vendor's events in the
-// vendor's order. A block of any other type, message_delta, message_stop or
-// an error ends the run and releases everything.
+// All of a reply's text blocks share one channel (anthropicTextRun), because
+// a client shows them as one text, citations split a reply into blocks
+// mid-sentence, and a tool call can sit between "SSN 900-12-" and "3456". So
+// a text block's stop does not release its tail: the tail waits for the next
+// text block's text, and the stop — with every event after it, a whole tool
+// call included — waits behind the tail. message_delta, message_stop or an
+// error ends the run and releases everything.
+//
+// A tool call's input is a partial JSON document until its block stops, and
+// masking a bare number inside a fragment would corrupt the call the caller
+// is about to parse. So its input_json_delta events are held until the block
+// stops; the joined input is then walked leaf by leaf as an unstreamed
+// reply's is. Nothing found: the vendor's deltas go out as they came. A value
+// masked: one input_json_delta carrying the whole masked input goes out in
+// the first delta's place, and the rest are dropped.
+//
+// Whatever waits does so in one queue, in the vendor's order, so the caller
+// still sees the vendor's events in the vendor's order. The queue and the
+// tool inputs together are capped at maxHeldEventBytes: past it the run of
+// text ends there, and a tool call whose input alone is past it goes out
+// unscanned and makes the stream unguardable (sg.g.unscanned).
 type anthropicEventGuard struct {
 	g *responseGuard
 	// cites counts the citations seen per content block, so a streamed
@@ -936,37 +1035,73 @@ type anthropicEventGuard struct {
 	cites map[int]int
 	// text marks the indexes of text blocks.
 	text map[int]bool
-	// held: events waiting behind a text block's held tail, keyed by that
-	// block's index. They go out as soon as the block is done.
-	held map[int][][]byte
-	// waitOn is the index of the block the current event must wait behind,
-	// or -1 when it can go out now. Set by event, read by hold.
-	waitOn int
-	// heldBytes is the size of everything in held.
+	// queue is what waits to go out, oldest first. Its head goes out as soon
+	// as it is ready; while anything waits, every later event waits too.
+	queue []*waiting
+	// tails maps a text field that has ended with its tail still held to its
+	// place in the queue.
+	tails map[*heldField]*waiting
+	// tools are the tool calls whose input is still arriving, by block index;
+	// unscanned the blocks whose input outgrew the cap and is relayed as it
+	// comes.
+	tools     map[int]*toolCall
+	unscanned map[int]bool
+	// take is the tool call the event just handled is input for. Set by
+	// event, read by hold.
+	take *toolCall
+	// heldBytes is the size of the queued events plus the tool inputs still
+	// being collected.
 	heldBytes int
+}
+
+// waiting is one queue entry: an event (gated by a tool call while it is
+// that call's input), or the place an ended text field's tail goes.
+type waiting struct {
+	ev   []byte
+	tool *toolCall
+
+	field *heldField
+	text  string // the field's released text not yet sent
+	done  bool   // every byte of the field has been released
+}
+
+// toolCall is one tool block's input, collected until the block stops.
+type toolCall struct {
+	index int
+	input strings.Builder
+	// ready: the block has stopped and its input was scanned (or given up
+	// on). masked, when set, replaces the input deltas: it goes out in the
+	// first one's place and the rest are dropped.
+	ready  bool
+	masked []byte
+	first  *waiting
 }
 
 func (a *anthropicEventGuard) event(ev map[string]any) (before [][]byte, changed bool) {
 	if a.text == nil {
-		a.text, a.held = map[int]bool{}, map[int][][]byte{}
+		a.text, a.tails = map[int]bool{}, map[*heldField]*waiting{}
+		a.tools, a.unscanned = map[int]*toolCall{}, map[int]bool{}
 	}
-	// A vendor that keeps sending events and never the next block's text
-	// cannot make the guard hold without limit: the run ends here, and what
-	// it held goes out before this event. A value split across this point is
-	// then scanned in two halves, as it would be around a tool block.
+	a.take = nil
 	var ended [][]byte
 	if a.heldBytes > maxHeldEventBytes {
-		ended = a.finish()
+		ended = a.overflow()
 	}
 	defer func() { before = append(ended, before...) }()
 	index := jsonInt(ev["index"])
 	path := anthropicTextPath(index)
-	own := ""
 	switch ev["type"] {
 	case "content_block_start":
 		block, _ := ev["content_block"].(map[string]any)
 		if block["type"] != "text" {
-			before = a.finish() // a tool or thinking block ends the run of text
+			// A tool call, thinking, a server tool's result: the text goes on
+			// across it. Input that arrives whole here is scanned here.
+			if in, ok := block["input"]; ok {
+				if v, c := guardJSONLeaves(a.g, in, anthropicInputPath(index)); c {
+					block["input"] = v
+					changed = true
+				}
+			}
 			break
 		}
 		a.text[index] = true
@@ -976,78 +1111,173 @@ func (a *anthropicEventGuard) event(ev map[string]any) (before [][]byte, changed
 			changed = a.citation(index, cm) || changed
 		}
 		if text, ok := block["text"].(string); ok && text != "" {
-			before, own = a.emit(a.g.add(anthropicTextRun, path, index, text), path)
-			block["text"] = own
+			block["text"] = a.place(a.g.add(anthropicTextRun, path, index, text), path)
 			changed = true
 		}
 	case "content_block_delta":
 		delta, _ := ev["delta"].(map[string]any)
-		if text, ok := delta["text"].(string); ok && delta["type"] == "text_delta" {
+		switch text, ok := delta["text"].(string); {
+		case ok && delta["type"] == "text_delta":
 			a.text[index] = true
-			before, own = a.emit(a.g.add(anthropicTextRun, path, index, text), path)
-			delta["text"] = own
+			delta["text"] = a.place(a.g.add(anthropicTextRun, path, index, text), path)
 			changed = true
-		} else if delta["type"] == "citations_delta" {
+		case delta["type"] == "citations_delta":
 			cm, _ := delta["citation"].(map[string]any)
 			changed = a.citation(index, cm)
+		case delta["type"] == "input_json_delta" && !a.unscanned[index]:
+			part, _ := delta["partial_json"].(string)
+			t := a.tools[index]
+			if t == nil {
+				t = &toolCall{index: index}
+				a.tools[index] = t
+			}
+			t.input.WriteString(part)
+			a.heldBytes += len(part)
+			a.take = t
 		}
 	case "content_block_stop":
 		if a.text[index] {
-			before, _ = a.emit(a.g.end(anthropicTextRun, path), "")
+			a.place(a.g.end(anthropicTextRun, path), "")
+		}
+		if t := a.tools[index]; t != nil {
+			a.closeTool(t)
 		}
 	case "message_delta", "message_stop", "error":
-		// The run of text is over. If the vendor skipped a block's stop — or
-		// is ending the stream with an error of its own — the held text still
-		// goes out first. A caller's SDK stops reading at the error.
-		before = a.finish()
+		// The reply's content is over. If the vendor skipped a block's stop —
+		// or is ending the stream with an error of its own — what is held
+		// still goes out first. A caller's SDK stops reading at the error.
+		a.closeTools()
+		a.place(a.g.flushPieces(anthropicTextRun), "")
 	}
-	a.waitOn = a.waitingOn()
-	return before, changed
+	return a.drain(), changed
 }
 
-// emit turns released pieces into events: a text delta for each field's
-// text, then, once the field is done, the events that waited behind it. The
-// text for ownPath, the field the current event carries, is returned instead,
-// to go out in that event.
-func (a *anthropicEventGuard) emit(ps []piece, ownPath string) (out [][]byte, own string) {
+// overflow is the cap. A vendor that keeps sending events and never the next
+// text block's text cannot make the guard hold without limit: the run of text
+// ends here, and what it held goes out before this event. A value split
+// across this point is then scanned in two halves. If a tool call's input is
+// still what holds the queue past the cap, that call goes out unscanned.
+func (a *anthropicEventGuard) overflow() [][]byte {
+	a.place(a.g.flushPieces(anthropicTextRun), "")
+	out := a.drain()
+	if a.heldBytes > maxHeldEventBytes {
+		for index, t := range a.tools {
+			a.heldBytes -= t.input.Len()
+			t.input.Reset()
+			t.ready = true
+			a.unscanned[index] = true
+			delete(a.tools, index)
+			a.g.unscanned = true
+		}
+		out = append(out, a.drain()...)
+	}
+	return out
+}
+
+// closeTool scans a tool call whose block has stopped.
+func (a *anthropicEventGuard) closeTool(t *toolCall) {
+	delete(a.tools, t.index)
+	raw := t.input.String()
+	a.heldBytes -= len(raw)
+	t.input.Reset()
+	t.ready = true
+	out, changed := guardToolInputJSON(a.g, t.index, raw)
+	if changed && a.g.action == actionMask {
+		t.masked = anthropicInputDelta(t.index, out)
+	}
+}
+
+func (a *anthropicEventGuard) closeTools() {
+	for _, t := range a.tools {
+		a.closeTool(t)
+	}
+}
+
+// place routes released text. Text for the field the current event carries
+// (ownPath) is returned, to go out in that event. Text for a field that has a
+// place in the queue goes there. Any other text becomes a delta of its own at
+// the back of the queue. Then every field that has ended with its tail still
+// held gets its place, at the back.
+func (a *anthropicEventGuard) place(ps []piece, ownPath string) (own string) {
 	for _, p := range ps {
-		if p.path == ownPath && !p.done {
+		switch w := a.tails[p.field]; {
+		case w != nil:
+			w.text += p.text
+			w.done = p.done
+		case p.path == ownPath && !p.done:
 			own += p.text
-		} else if p.text != "" {
-			out = append(out, anthropicTextDelta(p.index, p.text))
-		}
-		if p.done {
-			for _, ev := range a.held[p.index] {
-				a.heldBytes -= len(ev)
-			}
-			out = append(out, a.held[p.index]...)
-			delete(a.held, p.index)
+		case p.text != "":
+			a.push(&waiting{ev: anthropicTextDelta(p.index, p.text)})
 		}
 	}
-	return out, own
+	if ch, ok := a.g.channels[anthropicTextRun]; ok {
+		for _, f := range ch.fields {
+			if f.ended && a.tails[f] == nil {
+				w := &waiting{field: f}
+				a.tails[f] = w
+				a.push(w)
+			}
+		}
+	}
+	return own
 }
 
-// waitingOn names the block an event arriving now has to wait behind: the
-// last text block that has ended with its tail still held, or -1.
-func (a *anthropicEventGuard) waitingOn() int {
-	ch, ok := a.g.channels[anthropicTextRun]
-	if !ok {
-		return -1
-	}
-	for i := len(ch.fields) - 1; i >= 0; i-- {
-		if ch.fields[i].ended {
-			return ch.fields[i].index
+func (a *anthropicEventGuard) push(w *waiting) {
+	a.queue = append(a.queue, w)
+	a.heldBytes += len(w.ev)
+}
+
+// drain sends the head of the queue for as long as it is ready.
+func (a *anthropicEventGuard) drain() [][]byte {
+	var out [][]byte
+	for len(a.queue) > 0 {
+		w := a.queue[0]
+		switch {
+		case w.field != nil:
+			if w.text != "" {
+				out = append(out, anthropicTextDelta(w.field.index, w.text))
+				w.text = ""
+			}
+			if !w.done {
+				return out
+			}
+			delete(a.tails, w.field)
+		case w.tool != nil:
+			if !w.tool.ready {
+				return out
+			}
+			switch {
+			case w.tool.masked == nil:
+				out = append(out, w.ev)
+			case w.tool.first == w:
+				out = append(out, w.tool.masked)
+			}
+		default:
+			out = append(out, w.ev)
 		}
+		a.heldBytes -= len(w.ev)
+		a.queue[0] = nil
+		a.queue = a.queue[1:]
 	}
-	return -1
+	return out
 }
 
 func (a *anthropicEventGuard) hold(ev []byte) bool {
-	if a.waitOn < 0 || a.held == nil {
+	if t := a.take; t != nil {
+		// Tool input waits for its block's stop even when nothing else is
+		// waiting.
+		a.take = nil
+		w := &waiting{ev: append([]byte(nil), ev...), tool: t}
+		if t.first == nil {
+			t.first = w
+		}
+		a.push(w)
+		return true
+	}
+	if len(a.queue) == 0 {
 		return false
 	}
-	a.held[a.waitOn] = append(a.held[a.waitOn], append([]byte(nil), ev...))
-	a.heldBytes += len(ev)
+	a.push(&waiting{ev: append([]byte(nil), ev...)})
 	return true
 }
 
@@ -1061,8 +1291,12 @@ func (a *anthropicEventGuard) citation(block int, cm map[string]any) bool {
 }
 
 func (a *anthropicEventGuard) finish() [][]byte {
-	out, _ := a.emit(a.g.flushPieces(anthropicTextRun), "")
-	return out
+	if a.text == nil {
+		return nil // no event was ever handled
+	}
+	a.closeTools()
+	a.place(a.g.flushPieces(anthropicTextRun), "")
+	return a.drain()
 }
 
 func (a *anthropicEventGuard) refusal(msg string) []byte {
@@ -1077,6 +1311,14 @@ func anthropicTextDelta(index int, text string) []byte {
 	data, _ := encodeObject(map[string]any{
 		"type": "content_block_delta", "index": index,
 		"delta": map[string]any{"type": "text_delta", "text": text},
+	})
+	return sseEvent("content_block_delta", data)
+}
+
+func anthropicInputDelta(index int, input string) []byte {
+	data, _ := encodeObject(map[string]any{
+		"type": "content_block_delta", "index": index,
+		"delta": map[string]any{"type": "input_json_delta", "partial_json": input},
 	})
 	return sseEvent("content_block_delta", data)
 }
@@ -1200,13 +1442,30 @@ func decodeObject(b []byte) (map[string]any, bool) {
 	return m, true
 }
 
+// decodeValue parses exactly one JSON value of any kind, numbers kept as
+// written. Trailing data makes it fail: re-encoding would silently drop it.
+func decodeValue(b []byte) (any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	return v, true
+}
+
 // encodeObject is json.Marshal without HTML escaping: model text is full of
 // <, > and &, and there is no reason for the guard to rewrite them.
-func encodeObject(m map[string]any) ([]byte, error) {
+func encodeObject(m map[string]any) ([]byte, error) { return encodeValue(m) }
+
+func encodeValue(v any) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(m); err != nil {
+	if err := enc.Encode(v); err != nil {
 		return nil, err
 	}
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
