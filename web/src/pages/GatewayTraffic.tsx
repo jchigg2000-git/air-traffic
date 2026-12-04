@@ -6,7 +6,7 @@ import ApiStateBanner from '../components/ApiStateBanner.tsx'
 import { relativeTime, fmtNum } from '../lib/format.ts'
 import { useClock } from '../lib/useClock.ts'
 
-const COLS = 'grid-cols-[0.7fr_0.9fr_0.6fr_1.2fr_0.7fr_1.3fr_0.8fr_0.6fr_0.8fr]'
+const COLS = 'grid-cols-[0.6fr_0.7fr_0.7fr_0.9fr_0.9fr_2.2fr_0.7fr_0.5fr_0.7fr]'
 
 // Action colours track what the gateway actually did to the request, not how
 // worried to be: mask and block both mean the filter fired.
@@ -18,8 +18,8 @@ const ACTION_COLOR: Record<string, string> = {
   error: 'var(--red)',
 }
 
-function ActionChip({ action, title }: { action: string; title?: string }) {
-  const color = ACTION_COLOR[action] ?? 'var(--muted)'
+function ActionChip({ action, title, color: tone }: { action: string; title?: string; color?: string }) {
+  const color = tone ?? ACTION_COLOR[action] ?? 'var(--muted)'
   return (
     <span
       className="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide"
@@ -34,13 +34,37 @@ function ActionChip({ action, title }: { action: string; title?: string }) {
 
 // "SSN×2, EMAIL×1" — counts and types only, mirroring what the gateway logs.
 // A value never leaves the data plane, so there is nothing here to reveal.
-function redactionSummary(r: GatewayRequest): string {
+function summarize(reds: GatewayRequest['redactions']): string {
   const counts = new Map<string, number>()
-  for (const red of r.redactions ?? []) counts.set(red.type, (counts.get(red.type) ?? 0) + 1)
+  for (const red of reds ?? []) counts.set(red.type, (counts.get(red.type) ?? 0) + 1)
   return [...counts.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([t, n]) => `${t}×${n}`)
     .join(', ')
+}
+
+function redactionSummary(r: GatewayRequest): string {
+  return summarize(r.redactions)
+}
+
+// The reply's half of the row, from a gateway running the response guard.
+// Kept apart from the request's: one is what the caller sent, the other what
+// the vendor sent back, and the two have different remedies.
+function responseSummary(r: GatewayRequest): string {
+  return summarize(r.response_redactions)
+}
+
+function responseTitle(r: GatewayRequest): string {
+  if (r.response_guard === 'unguardable')
+    return r.error
+      ? 'The response guard could not read the vendor reply, so the gateway refused it (fail-closed).'
+      : 'The response guard could not read the vendor reply; it was relayed unscanned (fail-open).'
+  if (!r.response_action) return 'Reply scanned by the response guard — nothing found.'
+  const what = responseSummary(r)
+  if (r.response_action === 'block')
+    return `Reply refused by the response guard: ${what}. ${r.stream ? 'The stream was cut before the value was sent.' : 'The caller received an error instead.'}`
+  if (r.response_action === 'mask') return `Masked in the vendor's reply before it reached the caller: ${what}.`
+  return `Found in the vendor's reply and relayed as-is (monitor only): ${what}.`
 }
 
 // Which app sent the request, and — when the app carries its own baseline —
@@ -91,7 +115,17 @@ export default function GatewayTraffic() {
     if (!filter.trim()) return all
     const q = filter.toLowerCase()
     return all.filter((r) =>
-      [r.route, r.model ?? '', r.action, r.error ?? '', r.request_id, r.app_id ?? '', r.subject ?? '', redactionSummary(r)]
+      [
+        r.route,
+        r.model ?? '',
+        r.action,
+        r.error ?? '',
+        r.request_id,
+        r.app_id ?? '',
+        r.subject ?? '',
+        redactionSummary(r),
+        r.response_action ? `reply ${r.response_action} ${responseSummary(r)}` : '',
+      ]
         .join(' ')
         .toLowerCase()
         .includes(q),
@@ -100,6 +134,8 @@ export default function GatewayTraffic() {
 
   const totals = useMemo(() => {
     let redactions = 0
+    let replyRedactions = 0
+    let guarded = 0
     let blocked = 0
     let errors = 0
     let tokensIn = 0
@@ -108,7 +144,9 @@ export default function GatewayTraffic() {
     const added: number[] = []
     for (const r of rows) {
       redactions += r.redactions?.length ?? 0
-      if (r.action === 'block') blocked++
+      replyRedactions += r.response_redactions?.length ?? 0
+      if (r.response_guard) guarded++
+      if (r.action === 'block' || r.response_action === 'block') blocked++
       if (r.error) errors++
       tokensIn += r.tokens_in ?? 0
       tokensOut += r.tokens_out ?? 0
@@ -117,7 +155,7 @@ export default function GatewayTraffic() {
     }
     added.sort((a, b) => a - b)
     const p95 = added.length ? added[Math.min(added.length - 1, Math.floor(added.length * 0.95))] : 0
-    return { redactions, blocked, errors, tokensIn, tokensOut, p95, apps: apps.size }
+    return { redactions, replyRedactions, guarded, blocked, errors, tokensIn, tokensOut, p95, apps: apps.size }
   }, [rows])
 
   return (
@@ -155,7 +193,17 @@ export default function GatewayTraffic() {
 
         <Tile label="Requests" value={fmtNum(rows.length)} />
         <Tile label="Apps" value={fmtNum(totals.apps)} />
-        <Tile label="Redactions" value={fmtNum(totals.redactions)} />
+        {/* The reply count appears only once a guarded gateway has reported:
+            a bare "0" beside a gateway that relays replies untouched would
+            read as "scanned, clean". */}
+        <Tile
+          label={totals.guarded ? 'Redactions · replies' : 'Redactions'}
+          value={
+            totals.guarded
+              ? `${fmtNum(totals.redactions)} · ${fmtNum(totals.replyRedactions)}`
+              : fmtNum(totals.redactions)
+          }
+        />
         <Tile
           label="Blocked / failed"
           value={`${fmtNum(totals.blocked)} / ${fmtNum(totals.errors)}`}
@@ -204,11 +252,33 @@ export default function GatewayTraffic() {
               <span className="truncate font-mono text-[11px] text-muted" title={r.model}>
                 {r.model || '—'}
               </span>
-              <span>
+              <span className="flex flex-wrap items-center gap-1">
                 <ActionChip {...actionLabel(r)} />
+                {(r.response_action || r.response_guard === 'unguardable') && (
+                  <ActionChip
+                    action={`↩ ${r.response_action ?? 'unread'}`}
+                    color={ACTION_COLOR[r.response_action ?? 'error']}
+                    title={responseTitle(r)}
+                  />
+                )}
               </span>
-              <span className="truncate font-mono text-[11px]" title={redactionSummary(r)}>
-                {redactionSummary(r) || <span className="text-faint">—</span>}
+              <span
+                className="truncate font-mono text-[11px]"
+                title={[redactionSummary(r), responseSummary(r) && `in the reply: ${responseSummary(r)}`]
+                  .filter(Boolean)
+                  .join(' · ')}
+              >
+                {redactionSummary(r) || (!r.response_guard && <span className="text-faint">—</span>)}
+                {responseSummary(r) && (
+                  <span className="text-muted" data-testid="reply-redactions">
+                    {redactionSummary(r) ? ' ' : ''}↩ {responseSummary(r)}
+                  </span>
+                )}
+                {r.response_guard === 'scanned' && !r.response_action && (
+                  <span className="text-[10px] text-faint" title={responseTitle(r)}>
+                    {redactionSummary(r) ? ' ' : ''}↩ clean
+                  </span>
+                )}
               </span>
               <span className="font-mono text-[11px] text-muted">
                 {r.tokens_in || r.tokens_out ? `${fmtNum(r.tokens_in ?? 0)}/${fmtNum(r.tokens_out ?? 0)}` : <span className="text-faint">—</span>}
@@ -241,7 +311,10 @@ export default function GatewayTraffic() {
       <p className="mt-3 text-xs text-faint">
         Token counts are what the vendor reported for each request, not an estimate — a response without a usage block
         stays blank rather than being guessed at. Cost is deliberately absent: pricing belongs to whoever owns the
-        vendor contract, not to the proxy.
+        vendor contract, not to the proxy. A <span className="font-mono">↩</span> marks the reply: what a gateway
+        running the response guard found in the vendor's answer, and whether it masked it, cut the stream, or only
+        reported it. No <span className="font-mono">↩</span> on a row means that reply was relayed unscanned — the
+        guard is opt-in (<span className="font-mono">GATEWAY_RESPONSE_GUARD=on</span>).
       </p>
     </div>
   )

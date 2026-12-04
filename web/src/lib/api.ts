@@ -214,6 +214,10 @@ export interface GatewayStatusEntry {
   /** The chain the gateway reports running. Absent on a pre-2026-08 heartbeat. */
   detectors?: string[]
   vendors: Record<string, string[]>
+  /** Whether this gateway scans what the vendor sends back, and the streaming
+   *  window it holds to do it. Absent: replies are relayed untouched. */
+  response_guard?: boolean
+  response_holdback_bytes?: number
   last_seen: string
   fresh: boolean
 }
@@ -279,6 +283,15 @@ export interface GatewayRequest {
   tokens_out?: number
   latency_ms: number
   added_latency_ms: number
+  /** Response side — present only from a gateway running the response guard.
+   *  `scanned`: the reply went through the detector. `unguardable`: it could
+   *  not be parsed, so it was refused (fail-closed) or relayed flagged. */
+  response_guard?: 'scanned' | 'unguardable' | string
+  /** What the guard did about a detection in the reply; absent when it found none. */
+  response_action?: string
+  /** Detections in the reply: offsets into the response field, never a value. */
+  response_redactions?: GatewayRedaction[]
+  response_added_latency_ms?: number
   at: string
 }
 
