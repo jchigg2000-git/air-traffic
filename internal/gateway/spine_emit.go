@@ -114,6 +114,13 @@ func routeObservations(route string, snap metricsSnapshot) []any {
 		d["pii_type"] = typ
 		obs = append(obs, gwObs(route, "gw_redactions", n, "count", d))
 	}
+	// Emitted only by a gateway running the response guard, and only for a
+	// window in which it found something.
+	for typ, n := range snap.ResponseByType {
+		d := dims()
+		d["pii_type"] = typ
+		obs = append(obs, gwObs(route, "gw_response_redactions", n, "count", d))
+	}
 	return obs
 }
 
@@ -221,6 +228,10 @@ func (s *Server) pushHeartbeat(ctx context.Context) error {
 	if st := s.chainState.Load(); st != chainNotRun {
 		ran := st == chainClean
 		rep.DetectorRan = &ran
+	}
+	if s.cfg.ResponseGuard {
+		rep.ResponseGuard = true
+		rep.ResponseHoldbackBytes = s.cfg.ResponseHoldback
 	}
 	if err := s.postJSON(ctx, "/api/gateway/enforcement", rep); err != nil {
 		s.log.Warn("enforcement heartbeat failed", "error", err)

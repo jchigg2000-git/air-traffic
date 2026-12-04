@@ -82,6 +82,10 @@ func NewRegex() *Regex {
 
 func (r *Regex) Name() string { return "regex" }
 
+// InProcess marks the regex tier as safe for Chain.RunLocal: it is pure,
+// linear-time and never leaves the process.
+func (r *Regex) InProcess() bool { return true }
+
 // SetPatternPack recompiles builtin + pack rules and atomically swaps the
 // recognizer set — the flywheel hot-reload path, no restart. Non-regex kinds
 // (deny lists, thresholds) are Presidio configuration and are skipped here.

@@ -106,16 +106,65 @@ func (c *Chain) Run(ctx context.Context, text string) ([]Span, []error) {
 			continue
 		}
 		for _, sp := range spans {
-			if guard, ok := typeGuards[sp.Type]; ok && !guard(text, sp.Start, sp.End) {
-				continue
+			if c.admit(text, sp) {
+				all = append(all, sp)
 			}
-			if sp.Start >= 0 && sp.End <= len(text) && c.allowed(sp.Type, text[sp.Start:sp.End]) {
-				continue
-			}
-			all = append(all, sp)
 		}
 	}
 	return Merge(all), errs
+}
+
+// admit applies the engine-independent half of the chain to one claimed span:
+// the type guards and the allow list. Run and RunLocal share it, so a span the
+// request side would overrule is overruled on the response side too.
+func (c *Chain) admit(text string, sp Span) bool {
+	if guard, ok := typeGuards[sp.Type]; ok && !guard(text, sp.Start, sp.End) {
+		return false
+	}
+	if sp.Start >= 0 && sp.End <= len(text) && c.allowed(sp.Type, text[sp.Start:sp.End]) {
+		return false
+	}
+	return true
+}
+
+// inProcess is implemented by an engine that runs inside the gateway process:
+// no network hop, no timeout, no failure mode. The response guard is limited
+// to these — it rescans a sliding window on every streamed delta, and a
+// sidecar round trip per delta is a latency bill no stream survives.
+type inProcess interface{ InProcess() bool }
+
+// HasLocal reports whether the chain carries at least one in-process engine,
+// i.e. whether RunLocal can find anything at all.
+func (c *Chain) HasLocal() bool {
+	for _, d := range c.Detectors {
+		if lp, ok := d.(inProcess); ok && lp.InProcess() {
+			return true
+		}
+	}
+	return false
+}
+
+// RunLocal runs only the in-process engines, with the same guards and allow
+// list as Run. It cannot fail, so it returns no errors: the response guard has
+// no detector-outage state to reason about.
+func (c *Chain) RunLocal(text string) []Span {
+	var all []Span
+	for _, d := range c.Detectors {
+		lp, ok := d.(inProcess)
+		if !ok || !lp.InProcess() {
+			continue
+		}
+		spans, err := d.Detect(context.Background(), text)
+		if err != nil {
+			continue
+		}
+		for _, sp := range spans {
+			if c.admit(text, sp) {
+				all = append(all, sp)
+			}
+		}
+	}
+	return Merge(all)
 }
 
 // Merge sorts spans and collapses overlaps: the union wins the extent, the

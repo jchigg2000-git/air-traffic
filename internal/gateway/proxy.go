@@ -45,6 +45,10 @@ type dialect struct {
 	newScanner  func() usageScanner
 	writeErr    func(w http.ResponseWriter, status int, errType, msg string)
 	defaultAuth string
+	// The response guard's view of this dialect (respguard.go): where the
+	// model's text sits in an unstreamed reply, and in each stream event.
+	guardJSON     func(*responseGuard, map[string]any) (changed bool)
+	newEventGuard func(*responseGuard) eventGuard
 }
 
 func anthropicDialect() dialect {
@@ -56,6 +60,10 @@ func anthropicDialect() dialect {
 		newScanner:  func() usageScanner { return newAnthropicUsageScanner() },
 		writeErr:    writeVendorError,
 		defaultAuth: config.AuthAPIKey,
+		guardJSON:   anthropicGuardJSON,
+		newEventGuard: func(g *responseGuard) eventGuard {
+			return &anthropicEventGuard{g: g}
+		},
 	}
 }
 
@@ -68,6 +76,10 @@ func openAIDialect() dialect {
 		newScanner:  func() usageScanner { return newOpenAIUsageScanner() },
 		writeErr:    writeOpenAIError,
 		defaultAuth: config.AuthBearer,
+		guardJSON:   openAIGuardJSON,
+		newEventGuard: func(g *responseGuard) eventGuard {
+			return &openAIEventGuard{g: g}
+		},
 	}
 }
 
@@ -188,8 +200,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 }
 
 // proxyRequest runs one request through the pipeline: read → detect →
-// redact/block → swap credential → forward → return (byte-faithful when
-// nothing was redacted).
+// redact/block → swap credential → forward → return. The reply is relayed
+// byte-faithfully unless the response guard is on (GATEWAY_RESPONSE_GUARD),
+// in which case it goes through respguard.go under the same action.
 //
 // Every exit records exactly one report — relayed, refused, or failed — so a
 // route failing all of its traffic shows up as failures rather than as an
@@ -340,6 +353,13 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request, d dialect)
 	if len(outBody) != len(body) {
 		outReq.ContentLength = int64(len(outBody))
 	}
+	guard := s.responseGuardFor(action)
+	if guard != nil {
+		// The guard has to read the reply. With the caller's Accept-Encoding
+		// forwarded, a compressed body would arrive still compressed; without
+		// it the transport negotiates gzip itself and undoes it on the way in.
+		outReq.Header.Del("Accept-Encoding")
+	}
 
 	resp, err := s.httpClient().Do(outReq)
 	if err != nil {
@@ -349,22 +369,34 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request, d dialect)
 	}
 	defer resp.Body.Close()
 
-	for k, vs := range resp.Header {
-		if hopByHop[http.CanonicalHeaderKey(k)] {
-			continue
-		}
-		for _, v := range vs {
-			w.Header().Add(k, v)
-		}
+	audit.UpstreamStatus = resp.StatusCode
+	audit.Stream = strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
+	// Only a 2xx reply is model output. A vendor error envelope is relayed as
+	// it came: it is what the caller's SDK has to parse, and it was produced
+	// from a request this gateway already filtered.
+	if guard == nil || resp.StatusCode < 200 || resp.StatusCode > 299 {
+		guard = nil
+	}
+	if guard != nil && !audit.Stream {
+		// An unstreamed reply is decided whole — relayed, masked or refused —
+		// so nothing is written until it has been scanned.
+		s.relayGuardedJSON(w, resp, d, guard, &audit, start)
+		return
+	}
+
+	copyResponseHeaders(w.Header(), resp.Header)
+	if guard != nil {
+		w.Header().Del("Content-Length") // the guard re-frames the stream
 	}
 	w.WriteHeader(resp.StatusCode)
 
-	audit.UpstreamStatus = resp.StatusCode
 	var tokensIn, tokensOut int64
-	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-		audit.Stream = true
+	switch {
+	case guard != nil:
+		tokensIn, tokensOut, err = s.relayGuardedStream(w, resp.Body, d, guard, d.newScanner(), &audit)
+	case audit.Stream:
 		tokensIn, tokensOut, err = copyStreamWith(w, resp.Body, d.newScanner())
-	} else {
+	default:
 		tokensIn, tokensOut, err = relayWithUsage(w, resp.Body, d.jsonUsage)
 	}
 	if err != nil {
@@ -372,6 +404,19 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request, d dialect)
 	}
 	audit.LatencyMS = time.Since(start).Milliseconds()
 	s.record(audit, tokensIn, tokensOut)
+}
+
+// copyResponseHeaders forwards the vendor's response headers, minus
+// hop-by-hop ones.
+func copyResponseHeaders(dst, src http.Header) {
+	for k, vs := range src {
+		if hopByHop[http.CanonicalHeaderKey(k)] {
+			continue
+		}
+		for _, v := range vs {
+			dst.Add(k, v)
+		}
+	}
 }
 
 // setUpstreamCredential presents the resolved credential the way this upstream

@@ -49,8 +49,9 @@ type GatewayRequestReport struct {
 	UpstreamStatus    int                `json:"upstream_status,omitempty"`
 	// GatewayStatus is the HTTP status the gateway wrote itself, set on every
 	// exit that answered the caller without relaying an upstream response
-	// (policy block, fail-closed trip, and every Error below). Exactly one of
-	// UpstreamStatus and GatewayStatus is set on a report.
+	// (policy block, fail-closed trip, a reply the response guard refused, and
+	// every Error below). Exactly one of UpstreamStatus and GatewayStatus is
+	// set on a report.
 	GatewayStatus int `json:"gateway_status,omitempty"`
 	// Error names why the gateway could not complete the request — one of the
 	// GatewayErr* codes, never free text. Empty on a relayed response and on a
@@ -62,12 +63,43 @@ type GatewayRequestReport struct {
 	// gateway estimate: absent usage stays zero rather than being guessed at.
 	// There is deliberately no cost field — see docs/plans/TODO-gateway-deferred.md;
 	// pricing belongs to whoever owns the contract, not to the proxy.
-	TokensIn       int64     `json:"tokens_in,omitempty"`
-	TokensOut      int64     `json:"tokens_out,omitempty"`
-	LatencyMS      int64     `json:"latency_ms"`
-	AddedLatencyMS int64     `json:"added_latency_ms"`
-	At             time.Time `json:"at"`
+	TokensIn       int64 `json:"tokens_in,omitempty"`
+	TokensOut      int64 `json:"tokens_out,omitempty"`
+	LatencyMS      int64 `json:"latency_ms"`
+	AddedLatencyMS int64 `json:"added_latency_ms"`
+	// The response-side half, set only by a gateway running the response
+	// guard (GATEWAY_RESPONSE_GUARD=on). All four are omitted otherwise, so a
+	// report from a guard-less gateway is byte-identical to what it was before
+	// these fields existed.
+	//
+	// ResponseGuard says what the guard did with the reply: ResponseScanned
+	// (every text field went through the detector) or ResponseUnguardable (the
+	// body could not be parsed, so nothing was scanned — refused under
+	// fail-closed, relayed and flagged under fail-open). Empty means the guard
+	// did not run on this response: it is off, the request never reached the
+	// vendor, or the vendor answered with a non-2xx error envelope.
+	ResponseGuard string `json:"response_guard,omitempty"`
+	// ResponseAction is what the guard did about a detection in the reply —
+	// mask, block or detect — and empty when it found nothing. Action above
+	// stays the request-side verdict; the two are independent.
+	ResponseAction string `json:"response_action,omitempty"`
+	// ResponseRedactions locates each detection in the reply: Path names the
+	// response field (content[0].text, choices[0].message.content) and the
+	// offsets are into that field's full text as the vendor sent it,
+	// reassembled across stream deltas. Same rule as Redactions: no value.
+	ResponseRedactions []GatewayRedaction `json:"response_redactions,omitempty"`
+	// ResponseAddedLatencyMS is the time spent scanning the reply. It is not
+	// the streaming cost — that is the holdback, a fixed number of bytes the
+	// heartbeat reports — only the detector's own CPU time.
+	ResponseAddedLatencyMS int64     `json:"response_added_latency_ms,omitempty"`
+	At                     time.Time `json:"at"`
 }
+
+// Values of GatewayRequestReport.ResponseGuard.
+const (
+	ResponseScanned     = "scanned"
+	ResponseUnguardable = "unguardable"
+)
 
 // Error codes a GatewayRequestReport can carry: the ways a proxied request
 // fails inside the gateway after the caller authenticated. Authentication
@@ -81,6 +113,10 @@ const (
 	GatewayErrUpstreamURL         = "upstream_url_unusable"
 	GatewayErrRequestBuild        = "request_build_failed"
 	GatewayErrUpstreamUnreachable = "upstream_unreachable"
+	// GatewayErrResponseUnguardable: the response guard is on and the vendor's
+	// 2xx reply could not be parsed for scanning (not JSON, compressed, or over
+	// the size limit), so under fail-closed the gateway refused to relay it.
+	GatewayErrResponseUnguardable = "response_unguardable"
 )
 
 // Bounds on a report's variable-size fields. Applied on both sides of the
@@ -111,6 +147,14 @@ func (r *GatewayRequestReport) Clamp() {
 	r.RequestedBaseline = truncate(r.RequestedBaseline, maxReportLabelLen)
 	r.Subject = truncate(r.Subject, maxReportSubjectLen)
 	r.Error = truncate(r.Error, maxReportLabelLen)
+	r.ResponseGuard = truncate(r.ResponseGuard, maxReportLabelLen)
+	r.ResponseAction = truncate(r.ResponseAction, maxReportLabelLen)
+	if len(r.ResponseRedactions) > maxReportRedactions {
+		r.ResponseRedactions = r.ResponseRedactions[:maxReportRedactions]
+	}
+	for i := range r.ResponseRedactions {
+		r.ResponseRedactions[i].Path = truncate(r.ResponseRedactions[i].Path, maxReportPathLen)
+	}
 	if len(r.DetectorErrors) > maxReportDetectorErrs {
 		r.DetectorErrors = r.DetectorErrors[:maxReportDetectorErrs]
 	}
@@ -171,8 +215,14 @@ type EnforcementReport struct {
 	// recent proxied request that ran the chain: false means at least one
 	// errored (under fail-open that request went out unfiltered by it), nil
 	// means no request has run the chain since the gateway started.
-	DetectorRan *bool     `json:"detector_ran,omitempty"`
-	At          time.Time `json:"at,omitempty"`
+	DetectorRan *bool `json:"detector_ran,omitempty"`
+	// ResponseGuard is whether this gateway scans what the vendor sends back,
+	// and ResponseHoldbackBytes is the streaming window it holds to do so.
+	// Reported, not inferred: the request-side claim in Vendors says nothing
+	// about replies, and a gateway without the guard relays them untouched.
+	ResponseGuard         bool      `json:"response_guard,omitempty"`
+	ResponseHoldbackBytes int       `json:"response_holdback_bytes,omitempty"`
+	At                    time.Time `json:"at,omitempty"`
 }
 
 // Pattern kinds: what shape of detector artifact a rule or proposal carries.

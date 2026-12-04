@@ -92,6 +92,10 @@ func (s *Server) record(a RequestAudit, tokensIn, tokensOut int64) {
 		"error", a.Error,
 		"latency_ms", a.LatencyMS,
 		"added_latency_ms", a.AddedLatencyMS,
+		"response_guard", a.ResponseGuard,
+		"response_action", a.ResponseAction,
+		"response_redactions", len(a.ResponseRedactions),
+		"response_types", typeSummary(a.ResponseRedactions),
 	)
 }
 

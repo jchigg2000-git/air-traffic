@@ -69,13 +69,19 @@ type metrics struct {
 	errors           int64
 	authFailures     int64
 	redactionsByType map[string]int64
-	tokensIn         int64
-	tokensOut        int64
-	addedLat         []float64
-	totalLat         []float64
+	// responseByType counts what the response guard found in replies. Kept
+	// apart from redactionsByType: one is the caller's data, the other the
+	// vendor's, and a sum of the two describes neither.
+	responseByType map[string]int64
+	tokensIn       int64
+	tokensOut      int64
+	addedLat       []float64
+	totalLat       []float64
 }
 
-func newMetrics() *metrics { return &metrics{redactionsByType: map[string]int64{}} }
+func newMetrics() *metrics {
+	return &metrics{redactionsByType: map[string]int64{}, responseByType: map[string]int64{}}
+}
 
 func (m *metrics) observe(a RequestAudit, tokensIn, tokensOut int64) {
 	m.mu.Lock()
@@ -97,6 +103,9 @@ func (m *metrics) observe(a RequestAudit, tokensIn, tokensOut int64) {
 	}
 	for _, r := range a.Redactions {
 		m.redactionsByType[r.Type]++
+	}
+	for _, r := range a.ResponseRedactions {
+		m.responseByType[r.Type]++
 	}
 	m.tokensIn += tokensIn
 	m.tokensOut += tokensOut
@@ -122,6 +131,7 @@ type metricsSnapshot struct {
 	Requests, Blocked, Masked, DetectOnly, FailTrips int64
 	Errors, AuthFailures                             int64
 	RedactionsByType                                 map[string]int64
+	ResponseByType                                   map[string]int64
 	TokensIn, TokensOut                              int64
 	AddedP50, AddedP95, AddedP99                     float64
 	TotalP50, TotalP95, TotalP99                     float64
@@ -136,6 +146,7 @@ func (m *metrics) drain() metricsSnapshot {
 		DetectOnly: m.detectOnly, FailTrips: m.failTrips,
 		Errors: m.errors, AuthFailures: m.authFailures,
 		RedactionsByType: m.redactionsByType,
+		ResponseByType:   m.responseByType,
 		TokensIn:         m.tokensIn, TokensOut: m.tokensOut,
 		AddedP50: percentile(m.addedLat, 0.50), AddedP95: percentile(m.addedLat, 0.95), AddedP99: percentile(m.addedLat, 0.99),
 		TotalP50: percentile(m.totalLat, 0.50), TotalP95: percentile(m.totalLat, 0.95), TotalP99: percentile(m.totalLat, 0.99),
@@ -144,6 +155,7 @@ func (m *metrics) drain() metricsSnapshot {
 	m.errors, m.authFailures = 0, 0
 	m.tokensIn, m.tokensOut = 0, 0
 	m.redactionsByType = map[string]int64{}
+	m.responseByType = map[string]int64{}
 	m.addedLat, m.totalLat = nil, nil
 	return snap
 }

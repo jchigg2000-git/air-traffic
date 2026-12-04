@@ -133,3 +133,40 @@ func TestLoadRejectsBadAction(t *testing.T) {
 		t.Fatal("want error: tokenize is G3, not in this slice")
 	}
 }
+
+// The response guard is off unless asked for, refuses to boot without an
+// in-process detector to run, and bounds the holdback at both ends.
+func TestLoadResponseGuard(t *testing.T) {
+	validEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ResponseGuard || cfg.ResponseHoldback != DefaultResponseHoldback {
+		t.Errorf("defaults = guard %v, holdback %d", cfg.ResponseGuard, cfg.ResponseHoldback)
+	}
+
+	t.Setenv("GATEWAY_RESPONSE_GUARD", "on")
+	t.Setenv("GATEWAY_RESPONSE_HOLDBACK_BYTES", "128")
+	if cfg, err = Load(); err != nil || !cfg.ResponseGuard || cfg.ResponseHoldback != 128 {
+		t.Errorf("guard on: cfg = %+v, err = %v", cfg, err)
+	}
+
+	for _, bad := range []string{"8", "100000"} {
+		t.Setenv("GATEWAY_RESPONSE_HOLDBACK_BYTES", bad)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "out of range") {
+			t.Errorf("holdback %s: want out-of-range rejection, got %v", bad, err)
+		}
+	}
+	t.Setenv("GATEWAY_RESPONSE_HOLDBACK_BYTES", "64")
+
+	t.Setenv("GATEWAY_DETECTORS", "presidio")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "in-process") {
+		t.Errorf("guard without regex: want rejection, got %v", err)
+	}
+	t.Setenv("GATEWAY_DETECTORS", "regex")
+	t.Setenv("GATEWAY_RESPONSE_GUARD", "maybe")
+	if _, err := Load(); err == nil {
+		t.Error("want rejection of an unknown GATEWAY_RESPONSE_GUARD value")
+	}
+}

@@ -1,0 +1,456 @@
+package gateway
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/jchigg2000-git/air-traffic/internal/gateway/detect"
+	"github.com/jchigg2000-git/air-traffic/internal/gateway/redact"
+	"github.com/jchigg2000-git/air-traffic/internal/model"
+)
+
+// A reply that volunteers values the prompt never held, plus the order-number
+// lookalike that must survive. Synthetic by construction.
+const (
+	leakText = "Here is the record on file. SSN 078-05-1120, card 4111 1111 1111 1111, " +
+		"email dana.reyes@example.org, phone 415-555-0132. " +
+		"Reference order ORD-123-45-6789 when you call."
+	leakTrap = "ORD-123-45-6789"
+)
+
+var leakValues = []string{"078-05-1120", "4111 1111 1111 1111", "dana.reyes@example.org", "415-555-0132"}
+
+// wholeTextMask is the reference answer: the same detectors run once over the
+// complete reply. The stream guard must reproduce it exactly, whatever the
+// chunking — that equality is what "the window does not change the verdict"
+// means.
+func wholeTextMask(text string) string {
+	chain := &detect.Chain{Detectors: []detect.Detector{detect.NewRegex()}}
+	return redact.Mask(text, chain.RunLocal(text))
+}
+
+// anthropicSSE renders text as an Anthropic stream cut every chunk bytes.
+func anthropicSSE(text string, chunk int) string {
+	var b strings.Builder
+	ev := func(name string, payload any) {
+		data, _ := json.Marshal(payload)
+		fmt.Fprintf(&b, "event: %s\ndata: %s\n\n", name, data)
+	}
+	ev("message_start", map[string]any{"type": "message_start", "message": map[string]any{
+		"id": "msg_1", "usage": map[string]int{"input_tokens": 41, "output_tokens": 0}}})
+	ev("content_block_start", map[string]any{"type": "content_block_start", "index": 0,
+		"content_block": map[string]any{"type": "text", "text": ""}})
+	for i := 0; i < len(text); i += chunk {
+		ev("content_block_delta", map[string]any{"type": "content_block_delta", "index": 0,
+			"delta": map[string]any{"type": "text_delta", "text": text[i:min(i+chunk, len(text))]}})
+	}
+	ev("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
+	ev("message_delta", map[string]any{"type": "message_delta",
+		"delta": map[string]any{"stop_reason": "end_turn"}, "usage": map[string]int{"output_tokens": 17}})
+	ev("message_stop", map[string]any{"type": "message_stop"})
+	return b.String()
+}
+
+// sseUpstream serves body as an event stream, one flush per event.
+func sseUpstream(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		for _, ev := range strings.SplitAfter(body, "\n\n") {
+			_, _ = io.WriteString(w, ev)
+			fl.Flush()
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// anthropicStreamText reassembles what a client would display, and returns the
+// event types in order. It fails on any event that is not well-formed.
+func anthropicStreamText(t *testing.T, raw string) (text string, types []string) {
+	t.Helper()
+	for _, ev := range strings.Split(raw, "\n\n") {
+		if strings.TrimSpace(ev) == "" {
+			continue
+		}
+		var data string
+		for _, line := range strings.Split(ev, "\n") {
+			if rest, ok := strings.CutPrefix(line, "data: "); ok {
+				data = rest
+			}
+		}
+		var parsed struct {
+			Type  string `json:"type"`
+			Delta struct {
+				Text string `json:"text"`
+			} `json:"delta"`
+		}
+		if err := json.Unmarshal([]byte(data), &parsed); err != nil {
+			t.Fatalf("malformed event %q: %v", ev, err)
+		}
+		types = append(types, parsed.Type)
+		if parsed.Type == "content_block_delta" {
+			text += parsed.Delta.Text
+		}
+	}
+	return text, types
+}
+
+func guardedGateway(t *testing.T, upstreamURL, action string, log *slog.Logger) *Server {
+	t.Helper()
+	t.Setenv("GATEWAY_RESPONSE_GUARD", "on")
+	t.Setenv("GATEWAY_REDACT_ACTION", action)
+	return newTestGatewayServer(t, upstreamURL, log)
+}
+
+const cleanStreamRequest = `{"model":"claude-test","stream":true,"messages":[{"role":"user","content":"look up the customer"}]}`
+
+// The regression test for the feature. A value the model produced is split
+// across SSE deltas so that no single event contains it; with the guard off it
+// reaches the caller, with the guard on it never does — and the masked stream
+// is exactly what a scan of the whole reply would have produced.
+func TestResponseGuardMasksValuesSplitAcrossStreamDeltas(t *testing.T) {
+	want := wholeTextMask(leakText)
+	for _, v := range leakValues {
+		if strings.Contains(want, v) {
+			t.Fatalf("reference mask still contains %q; the fixture no longer exercises the detector", v)
+		}
+	}
+
+	for _, chunk := range []int{1, 3, 5, 7, 48, 400} {
+		t.Run(fmt.Sprintf("delta=%dB", chunk), func(t *testing.T) {
+			upstream := sseUpstream(t, anthropicSSE(leakText, chunk))
+
+			// Control: the same reply through a gateway without the guard.
+			open := httptest.NewServer(newTestGatewayServer(t, upstream.URL, discardLogger()).Routes())
+			defer open.Close()
+			resp := postMessages(t, open.URL, cleanStreamRequest)
+			raw, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if leaked, _ := anthropicStreamText(t, string(raw)); leaked != leakText {
+				t.Fatalf("unguarded gateway altered the stream: %q", leaked)
+			}
+
+			var logs bytes.Buffer
+			gw := guardedGateway(t, upstream.URL, "mask", slog.New(slog.NewJSONHandler(&logs, nil)))
+			guarded := httptest.NewServer(gw.Routes())
+			defer guarded.Close()
+			resp = postMessages(t, guarded.URL, cleanStreamRequest)
+			raw, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+
+			got, types := anthropicStreamText(t, string(raw))
+			for _, v := range leakValues {
+				if strings.Contains(string(raw), v) || strings.Contains(got, v) {
+					t.Errorf("planted value %q reached the caller", v)
+				}
+			}
+			if got != want {
+				t.Errorf("streamed mask differs from the whole-text mask\n got: %q\nwant: %q", got, want)
+			}
+			if !strings.Contains(got, leakTrap) {
+				t.Errorf("order-number lookalike %s was altered: %q", leakTrap, got)
+			}
+			if types[0] != "message_start" || types[len(types)-1] != "message_stop" ||
+				types[len(types)-2] != "message_delta" || types[len(types)-3] != "content_block_stop" {
+				t.Errorf("event framing changed: %v", types)
+			}
+
+			audits := gw.audits.drain()
+			if len(audits) != 1 {
+				t.Fatalf("want 1 report, got %d", len(audits))
+			}
+			a := audits[0]
+			if a.Action != actionPass || a.ResponseGuard != model.ResponseScanned || a.ResponseAction != actionMask {
+				t.Errorf("report = action %q, response_guard %q, response_action %q", a.Action, a.ResponseGuard, a.ResponseAction)
+			}
+			if len(a.Redactions) != 0 {
+				t.Errorf("response detections were filed as request redactions: %+v", a.Redactions)
+			}
+			if a.TokensIn != 41 || a.TokensOut != 17 {
+				t.Errorf("usage through the guard = (%d, %d), want (41, 17)", a.TokensIn, a.TokensOut)
+			}
+			// Offsets are into the reply as the vendor sent it, so they locate
+			// each planted value exactly — without the report ever holding one.
+			var located []string
+			for _, r := range a.ResponseRedactions {
+				if r.Path != "content[0].text" {
+					t.Errorf("redaction path = %q", r.Path)
+				}
+				located = append(located, leakText[r.Start:r.End])
+			}
+			if strings.Join(located, "|") != strings.Join(leakValues, "|") {
+				t.Errorf("response redactions locate %q, want %q", located, leakValues)
+			}
+			report, _ := json.Marshal(a)
+			for _, v := range leakValues {
+				if strings.Contains(logs.String(), v) || strings.Contains(string(report), v) {
+					t.Errorf("planted value %q reached a log line or the report", v)
+				}
+			}
+		})
+	}
+}
+
+// The window must reach the same verdict as a scan of the whole text when the
+// evidence that settles it arrives late or was released early.
+func TestResponseGuardWindowAgreesWithWholeText(t *testing.T) {
+	filler := strings.Repeat("Nothing sensitive in this sentence at all. ", 4)
+	cases := map[string]string{
+		// A complete SSN at the tail, overruled by the hyphen that follows it.
+		"overruled by what follows": filler + "Ticket 123-45-6789-0042 is closed. " + filler,
+		// The "ORD-" that disqualifies the match is released before the
+		// digits are scanned again: only the kept left context remembers it.
+		"overruled by what was released": filler + "Reference ORD-123-45-6789 for the refund. " + filler,
+		"value at the very end":          filler + "Reach her at dana.reyes@example.org",
+		"value at the very start":        "078-05-1120 is the number on file. " + filler,
+		"multibyte text around a value":  "Résumé reçu — «078-05-1120» — très bien, merci beaucoup à tous. " + filler,
+		"back to back values":            filler + "078-05-1120 415-555-0132 dana.reyes@example.org " + filler,
+	}
+	for name, text := range cases {
+		t.Run(name, func(t *testing.T) {
+			want := wholeTextMask(text)
+			for _, chunk := range []int{1, 2, 5, 13, 64, 65} {
+				g := &responseGuard{
+					chain:  &detect.Chain{Detectors: []detect.Detector{detect.NewRegex()}},
+					action: actionMask, holdback: 64, channels: map[string]*textChannel{},
+				}
+				var got strings.Builder
+				for i := 0; i < len(text); i += chunk {
+					got.WriteString(g.push("content[0].text", 0, text[i:min(i+chunk, len(text))]))
+				}
+				got.WriteString(g.flush("content[0].text"))
+				if got.String() != want {
+					t.Errorf("delta=%dB\n got: %q\nwant: %q", chunk, got.String(), want)
+				}
+			}
+		})
+	}
+}
+
+// Under block the stream is cut before the value goes out, with an error the
+// caller's SDK can parse.
+func TestResponseGuardBlockCutsTheStream(t *testing.T) {
+	upstream := sseUpstream(t, anthropicSSE(leakText, 5))
+	gw := guardedGateway(t, upstream.URL, "block", discardLogger())
+	srv := httptest.NewServer(gw.Routes())
+	defer srv.Close()
+
+	resp := postMessages(t, srv.URL, cleanStreamRequest)
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	for _, v := range leakValues {
+		if strings.Contains(string(raw), v) {
+			t.Errorf("planted value %q reached the caller before the cut", v)
+		}
+	}
+	text, types := anthropicStreamText(t, string(raw))
+	if types[len(types)-1] != "error" {
+		t.Fatalf("stream did not end in an error event: %v", types)
+	}
+	if !strings.Contains(string(raw), "event: error\n") || !strings.Contains(string(raw), "response blocked by gateway policy: detected SSN×1") {
+		t.Errorf("missing the in-band refusal: %q", raw)
+	}
+	if !strings.HasPrefix(leakText, text) || strings.Contains(text, "SSN 0") {
+		t.Errorf("text delivered before the cut = %q", text)
+	}
+	a := gw.audits.drain()[0]
+	if a.ResponseAction != actionBlock || len(a.ResponseRedactions) != 1 || a.ResponseRedactions[0].Type != "SSN" {
+		t.Errorf("report = %+v", a)
+	}
+}
+
+func TestResponseGuardUnstreamedReply(t *testing.T) {
+	reply := func(text string) string {
+		b, _ := json.Marshal(map[string]any{
+			"id": "msg_1", "type": "message", "role": "assistant",
+			"content": []map[string]any{{"type": "text", "text": text}},
+			"usage":   map[string]int{"input_tokens": 12, "output_tokens": 34},
+		})
+		return string(b)
+	}
+	serve := func(t *testing.T, contentType, body string) *httptest.Server {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", contentType)
+			_, _ = io.WriteString(w, body)
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	const request = `{"model":"claude-test","messages":[{"role":"user","content":"look up the customer"}]}`
+	call := func(t *testing.T, gw *Server) (int, string, RequestAudit) {
+		t.Helper()
+		srv := httptest.NewServer(gw.Routes())
+		defer srv.Close()
+		resp := postMessages(t, srv.URL, request)
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body), gw.audits.drain()[0]
+	}
+
+	t.Run("mask rewrites the text and nothing else", func(t *testing.T) {
+		up := serve(t, "application/json", reply(leakText))
+		status, body, a := call(t, guardedGateway(t, up.URL, "mask", discardLogger()))
+		var got struct {
+			ID      string `json:"id"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+			Usage struct {
+				OutputTokens int `json:"output_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(body), &got); err != nil {
+			t.Fatalf("masked reply is not valid JSON: %v\n%s", err, body)
+		}
+		if status != 200 || got.Content[0].Text != wholeTextMask(leakText) || got.ID != "msg_1" || got.Usage.OutputTokens != 34 {
+			t.Errorf("status %d, reply %s", status, body)
+		}
+		if a.ResponseAction != actionMask || len(a.ResponseRedactions) != len(leakValues) || a.UpstreamStatus != 200 || a.TokensOut != 34 {
+			t.Errorf("report = %+v", a)
+		}
+	})
+
+	t.Run("a clean reply is relayed byte for byte", func(t *testing.T) {
+		clean := reply("Nothing on file for <that> customer & no notes.")
+		up := serve(t, "application/json", clean)
+		status, body, a := call(t, guardedGateway(t, up.URL, "mask", discardLogger()))
+		if status != 200 || body != clean {
+			t.Errorf("clean reply was altered: %s", body)
+		}
+		if a.ResponseGuard != model.ResponseScanned || a.ResponseAction != "" {
+			t.Errorf("report = guard %q action %q", a.ResponseGuard, a.ResponseAction)
+		}
+	})
+
+	t.Run("block refuses with a non-retryable status and keeps the bill", func(t *testing.T) {
+		up := serve(t, "application/json", reply(leakText))
+		status, body, a := call(t, guardedGateway(t, up.URL, "block", discardLogger()))
+		if status != http.StatusUnprocessableEntity || !strings.Contains(body, "response blocked by gateway policy") {
+			t.Errorf("status %d, body %s", status, body)
+		}
+		for _, v := range leakValues {
+			if strings.Contains(body, v) {
+				t.Errorf("refusal carries planted value %q", v)
+			}
+		}
+		if a.ResponseAction != actionBlock || a.GatewayStatus != 422 || a.UpstreamStatus != 0 || a.TokensIn != 12 || a.TokensOut != 34 {
+			t.Errorf("report = %+v", a)
+		}
+	})
+
+	t.Run("a reply it cannot read is refused, not waved through", func(t *testing.T) {
+		up := serve(t, "text/plain", "SSN 078-05-1120, not JSON at all")
+		status, body, a := call(t, guardedGateway(t, up.URL, "mask", discardLogger()))
+		if status != http.StatusBadGateway || strings.Contains(body, "078-05-1120") {
+			t.Errorf("status %d, body %s", status, body)
+		}
+		if a.ResponseGuard != model.ResponseUnguardable || a.Error != model.GatewayErrResponseUnguardable {
+			t.Errorf("report = guard %q error %q", a.ResponseGuard, a.Error)
+		}
+	})
+}
+
+// The OpenAI dialect: text in choices[].delta.content, released by the finish
+// chunk, terminated by [DONE]; logprobs would restate the masked text.
+func TestResponseGuardOpenAIStream(t *testing.T) {
+	var b strings.Builder
+	chunk := func(delta map[string]any, finish any, logprobs any) {
+		choice := map[string]any{"index": 0, "delta": delta, "finish_reason": finish}
+		if logprobs != nil {
+			choice["logprobs"] = logprobs
+		}
+		data, _ := json.Marshal(map[string]any{
+			"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1789000000,
+			"model": "test-model", "choices": []any{choice},
+		})
+		fmt.Fprintf(&b, "data: %s\n\n", data)
+	}
+	chunk(map[string]any{"role": "assistant", "content": ""}, nil, nil)
+	for i := 0; i < len(leakText); i += 6 {
+		piece := leakText[i:min(i+6, len(leakText))]
+		chunk(map[string]any{"content": piece}, nil,
+			map[string]any{"content": []any{map[string]any{"token": piece}}})
+	}
+	chunk(map[string]any{}, "stop", nil)
+	b.WriteString("data: [DONE]\n\n")
+	upstream := sseUpstream(t, b.String())
+
+	t.Setenv("GATEWAY_RESPONSE_GUARD", "on")
+	gw := newDualRouteServer(t, upstream.URL, upstream.URL)
+	srv := httptest.NewServer(gw.Routes())
+	defer srv.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"test-model","stream":true,"messages":[{"role":"user","content":"look up the customer"}]}`))
+	req.Header.Set("Authorization", "Bearer "+testClientKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	for _, v := range leakValues {
+		if strings.Contains(string(raw), v) {
+			t.Errorf("planted value %q reached the caller", v)
+		}
+	}
+	if !strings.HasSuffix(string(raw), "data: [DONE]\n\n") {
+		t.Errorf("stream does not end with the [DONE] sentinel: %q", raw[max(0, len(raw)-80):])
+	}
+	var text string
+	sawFinish := false
+	for _, ev := range strings.Split(string(raw), "\n\n") {
+		data, ok := strings.CutPrefix(ev, "data: ")
+		if !ok || data == "[DONE]" {
+			continue
+		}
+		var parsed struct {
+			ID      string      `json:"id"`
+			Created json.Number `json:"created"`
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+				FinishReason *string `json:"finish_reason"`
+				Logprobs     any     `json:"logprobs"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(data), &parsed); err != nil {
+			t.Fatalf("malformed chunk %q: %v", data, err)
+		}
+		if parsed.ID != "chatcmpl-1" || parsed.Created.String() != "1789000000" {
+			t.Errorf("chunk envelope changed: %s", data)
+		}
+		c := parsed.Choices[0]
+		if c.Logprobs != nil {
+			t.Errorf("logprobs relayed beside a guarded reply: %s", data)
+		}
+		if sawFinish && c.Delta.Content != "" {
+			t.Errorf("text arrived after the finish chunk: %s", data)
+		}
+		sawFinish = sawFinish || c.FinishReason != nil
+		text += c.Delta.Content
+	}
+	if text != wholeTextMask(leakText) {
+		t.Errorf("streamed mask differs from the whole-text mask\n got: %q\nwant: %q", text, wholeTextMask(leakText))
+	}
+	a := gw.audits.drain()[0]
+	if a.ResponseAction != actionMask || len(a.ResponseRedactions) != len(leakValues) ||
+		a.ResponseRedactions[0].Path != "choices[0].message.content" {
+		t.Errorf("report = %+v", a)
+	}
+}

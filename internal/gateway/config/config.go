@@ -64,7 +64,27 @@ type Config struct {
 	ObsPushInterval    time.Duration
 	PolicyPullInterval time.Duration
 	MaxBodyBytes       int64
+	// ResponseGuard turns on response-side enforcement: the model's reply is
+	// scanned by the in-process detectors and masked/blocked under the same
+	// action the request resolved to. Off by default — responses then relay
+	// byte-faithfully, exactly as before the guard existed.
+	ResponseGuard bool
+	// ResponseHoldback is how many bytes of streamed text the guard keeps back
+	// so a value split across SSE deltas is seen whole before any of it is
+	// released. It is the guard's guarantee and its cost in one number: any
+	// detectable value no longer than this is caught, and streamed text
+	// reaches the caller this many bytes late.
+	ResponseHoldback int
 }
+
+// Bounds on GATEWAY_RESPONSE_HOLDBACK_BYTES. Below the floor an IBAN (up to
+// 34 characters) no longer fits and the guarantee would be weaker than the
+// detector; the ceiling keeps "streaming" meaning something.
+const (
+	MinResponseHoldback     = 48
+	MaxResponseHoldback     = 4096
+	DefaultResponseHoldback = 64
+)
 
 var (
 	// The raw-credential shapes (redact.LooksLikeRawSecret) embedded mid-value,
@@ -153,6 +173,33 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+
+	switch guard := env("GATEWAY_RESPONSE_GUARD", "off"); guard {
+	case "off":
+	case "on":
+		cfg.ResponseGuard = true
+		// The guard runs in-process engines only (detect.Chain.RunLocal). A
+		// chain without one would boot, report the guard as on, and scan
+		// nothing — refuse instead of shipping an enforcement claim with no
+		// detector behind it.
+		hasRegex := false
+		for _, d := range cfg.Detectors {
+			hasRegex = hasRegex || d == "regex"
+		}
+		if !hasRegex {
+			return Config{}, fmt.Errorf("GATEWAY_RESPONSE_GUARD=on needs regex in GATEWAY_DETECTORS: the response guard runs in-process detectors only")
+		}
+	default:
+		return Config{}, fmt.Errorf("GATEWAY_RESPONSE_GUARD %q (want off, on)", guard)
+	}
+	holdback, err := envInt64("GATEWAY_RESPONSE_HOLDBACK_BYTES", DefaultResponseHoldback)
+	if err != nil {
+		return Config{}, err
+	}
+	if holdback < MinResponseHoldback || holdback > MaxResponseHoldback {
+		return Config{}, fmt.Errorf("GATEWAY_RESPONSE_HOLDBACK_BYTES %d is out of range (want %d..%d)", holdback, MinResponseHoldback, MaxResponseHoldback)
+	}
+	cfg.ResponseHoldback = int(holdback)
 	return cfg, nil
 }
 
