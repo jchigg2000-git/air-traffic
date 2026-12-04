@@ -446,8 +446,9 @@ func TestResponseGuardMasksCitedText(t *testing.T) {
 }
 
 // anthropicBlocksSSE renders an Anthropic stream with one text block per
-// entry of blocks, each cut every chunk bytes, and a ping between blocks. An
-// entry starting with "tool:" is a tool_use block instead.
+// entry of blocks, each cut every chunk bytes (an empty block gets one empty
+// delta), and a ping between blocks. An entry starting with "tool:" is a
+// tool_use block instead.
 func anthropicBlocksSSE(blocks []string, chunk int) string {
 	var b strings.Builder
 	ev := func(name string, payload any) {
@@ -466,7 +467,7 @@ func anthropicBlocksSSE(blocks []string, chunk int) string {
 		}
 		ev("content_block_start", map[string]any{"type": "content_block_start", "index": i,
 			"content_block": map[string]any{"type": "text", "text": ""}})
-		for j := 0; j < len(text); j += chunk {
+		for j := 0; j < max(len(text), 1); j += chunk {
 			ev("content_block_delta", map[string]any{"type": "content_block_delta", "index": i,
 				"delta": map[string]any{"type": "text_delta", "text": text[j:min(j+chunk, len(text))]}})
 		}
@@ -654,6 +655,50 @@ func TestResponseGuardRunEndsAtToolBlock(t *testing.T) {
 	texts := anthropicFraming(t, raw)
 	if joinBlocks(texts) != "SSN 900-12-3456 on file." || len(g.redactions) != 0 {
 		t.Errorf("a value split around a tool block is now caught (%v): update README and ROADMAP GATEWAY-8", texts)
+	}
+}
+
+// A vendor that follows a held tail with block after block of nothing makes
+// the guard neither slower per event nor hold without limit. Empty text opens
+// no field, so each release walks the same short list (it used to walk one
+// entry per empty block); and the events held behind the tail are capped,
+// past which the run of text ends.
+func TestResponseGuardHoldIsBounded(t *testing.T) {
+	blocks := []string{"The number on file is SSN 900-12-"}
+	for range 3000 {
+		blocks = append(blocks, "")
+	}
+	blocks = append(blocks, "3456, per the intake form.")
+	stream := anthropicBlocksSSE(blocks, 5)
+
+	g := &responseGuard{
+		chain:  &detect.Chain{Detectors: []detect.Detector{detect.NewRegex()}},
+		action: actionMask, holdback: 64, channels: map[string]*textChannel{},
+	}
+	sg := &sseGuard{g: g, eg: &anthropicEventGuard{g: g}}
+	var out []byte
+	most := 0
+	for _, ev := range strings.SplitAfter(stream, "\n\n") {
+		out = append(out, sg.feed([]byte(ev))...)
+		if ch, ok := g.channels[anthropicTextRun]; ok {
+			most = max(most, len(ch.fields))
+		}
+	}
+	out = append(out, sg.end()...)
+	if most > 2 {
+		t.Errorf("the channel grew to %d fields: one per empty block", most)
+	}
+	texts := anthropicFraming(t, string(out))
+	if got := joinBlocks(texts); got != "The number on file is SSN [SSN], per the intake form." {
+		t.Errorf("text = %q", got)
+	}
+
+	// Past the cap the run ends, and the halves are scanned apart.
+	defer func(was int) { maxHeldEventBytes = was }(maxHeldEventBytes)
+	maxHeldEventBytes = 4 << 10
+	raw, g := guardAnthropicStream(actionMask, stream, 512)
+	if got := joinBlocks(anthropicFraming(t, raw)); got != "The number on file is SSN 900-12-3456, per the intake form." || len(g.redactions) != 0 {
+		t.Errorf("past the cap the run should have ended: %q", got)
 	}
 }
 

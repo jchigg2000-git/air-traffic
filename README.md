@@ -444,7 +444,8 @@ block's text, and the stop, with every event after it, waits behind the tail, so
 gets the vendor's events in the vendor's order. The placeholder goes where the value began and the
 rest of the value is removed from the next block; the report carries one entry per block, each
 located in its own block. A block of another type (a tool call, thinking), `message_delta` or the
-end of the message closes the run. Same equality, wherever the block boundaries fall
+end of the message closes the run, and so does holding more than 4 MB of events behind a tail (a
+vendor that never sends the next block's text). Same equality, wherever the block boundaries fall
 (`TestResponseGuardTextBlocksAgreeWithWholeText`). Unstreamed replies join their consecutive text
 blocks the same way.
 

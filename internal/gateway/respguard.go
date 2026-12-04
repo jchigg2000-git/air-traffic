@@ -64,6 +64,13 @@ const (
 	maxGuardedJSONBytes = 4 << 20
 )
 
+// maxHeldEventBytes bounds the events an Anthropic stream holds behind a
+// text block's tail while it waits for the next block's text — the same
+// ceiling as an unstreamed reply. Past it the run of text ends there (see
+// anthropicEventGuard), as if a block of another type had arrived. A variable
+// so a test can lower it.
+var maxHeldEventBytes = maxGuardedJSONBytes
+
 // responseGuard is one request's response-side filter: the text channels of
 // the reply (one per OpenAI choice; one per run of consecutive Anthropic text
 // blocks), and what was found in them.
@@ -151,6 +158,12 @@ func (s *Server) responseGuardFor(action string) *responseGuard {
 // returns what may be sent now. Text for a field other than the channel's
 // last one starts a new field and ends the previous one.
 func (g *responseGuard) add(key, path string, index int, delta string) []piece {
+	if delta == "" {
+		// Nothing to scan, and no field to open: a field holding no bytes
+		// still has to be walked on every release until the run ends, so a
+		// stream of empty blocks would make each release slower than the last.
+		return nil
+	}
 	ch, ok := g.channels[key]
 	if !ok {
 		ch = &textChannel{}
@@ -745,7 +758,11 @@ func (sg *sseGuard) finishEvents() [][]byte {
 func (sg *sseGuard) process(raw []byte) []byte {
 	payload, ok := sseEventData(raw)
 	if !ok {
-		return raw // comment, keep-alive, or an event with no data
+		// Comment, keep-alive, or an event with no data. Sent at once even
+		// while the guard is holding events behind a text block's tail: it
+		// carries nothing a client orders by, and a keep-alive that waited
+		// would not keep anything alive.
+		return raw
 	}
 	if string(payload) == "[DONE]" {
 		// OpenAI's terminator: anything still held goes out ahead of it.
@@ -925,12 +942,23 @@ type anthropicEventGuard struct {
 	// waitOn is the index of the block the current event must wait behind,
 	// or -1 when it can go out now. Set by event, read by hold.
 	waitOn int
+	// heldBytes is the size of everything in held.
+	heldBytes int
 }
 
 func (a *anthropicEventGuard) event(ev map[string]any) (before [][]byte, changed bool) {
 	if a.text == nil {
 		a.text, a.held = map[int]bool{}, map[int][][]byte{}
 	}
+	// A vendor that keeps sending events and never the next block's text
+	// cannot make the guard hold without limit: the run ends here, and what
+	// it held goes out before this event. A value split across this point is
+	// then scanned in two halves, as it would be around a tool block.
+	var ended [][]byte
+	if a.heldBytes > maxHeldEventBytes {
+		ended = a.finish()
+	}
+	defer func() { before = append(ended, before...) }()
 	index := jsonInt(ev["index"])
 	path := anthropicTextPath(index)
 	own := ""
@@ -989,6 +1017,9 @@ func (a *anthropicEventGuard) emit(ps []piece, ownPath string) (out [][]byte, ow
 			out = append(out, anthropicTextDelta(p.index, p.text))
 		}
 		if p.done {
+			for _, ev := range a.held[p.index] {
+				a.heldBytes -= len(ev)
+			}
 			out = append(out, a.held[p.index]...)
 			delete(a.held, p.index)
 		}
@@ -1016,6 +1047,7 @@ func (a *anthropicEventGuard) hold(ev []byte) bool {
 		return false
 	}
 	a.held[a.waitOn] = append(a.held[a.waitOn], append([]byte(nil), ev...))
+	a.heldBytes += len(ev)
 	return true
 }
 

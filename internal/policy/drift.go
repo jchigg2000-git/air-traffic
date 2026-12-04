@@ -86,7 +86,8 @@ func gatewayDrift(st *store.Store, ts time.Time) []model.DriftRecord {
 					if rep.PolicyBaseline == "" { // ActionDefaulted
 						d.Actual = "gateway enforcing its built-in default (action " + rep.Action + ")"
 						d.Message = "control plane has no applied policy and gateway " + rep.GatewayID + " holds none either; it is enforcing " +
-							c.Key + " under its built-in default action " + rep.Action + ", which neither side chose. Apply a policy to set it"
+							c.Key + ", and callers without an app baseline get its built-in default action " + rep.Action +
+							", which neither side chose. Apply a policy to set it"
 					}
 					records = append(records, d)
 					emitGatewayDriftObs(st, a, c, "amber", "warning", ts)
