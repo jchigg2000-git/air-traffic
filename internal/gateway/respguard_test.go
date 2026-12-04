@@ -269,7 +269,7 @@ func TestResponseGuardBlockCutsTheStream(t *testing.T) {
 	if !strings.Contains(string(raw), "event: error\n") || !strings.Contains(string(raw), "response blocked by gateway policy: detected SSN×1") {
 		t.Errorf("missing the in-band refusal: %q", raw)
 	}
-	if !strings.HasPrefix(leakText, text) || strings.Contains(text, "SSN 0") {
+	if !strings.HasPrefix(leakText, text) || strings.Contains(text, "SSN 9") {
 		t.Errorf("text delivered before the cut = %q", text)
 	}
 	a := gw.audits.drain()[0]
