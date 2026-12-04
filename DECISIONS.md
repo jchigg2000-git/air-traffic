@@ -527,3 +527,13 @@ it did not scan.
 **No catalog capability, no `proxy_enforced` claim.** The heartbeat reports that the guard is on
 and how much it holds back. Whether "response redaction" is a capability the control plane should
 track per vendor is a product question (it has the same shape as PIVOT-4) and was left alone.
+
+## 2026-12-03 — Response guard stays opt-in, off by default
+
+**Ratified by you** (`/ask-me` chip selection). Your words: "Keep opt-in".
+The fork: the standing of the synchronous response guard (`GATEWAY_RESPONSE_GUARD`, the
+`CLAUDE-ORIGIN` entry above): opt-in, on by default, or removed.
+Rejected: "On by default" (every reply guarded, every stream takes the holdback delay); "Never
+mine — drop it" (revert the guard); "Defer".
+Scope: this ratifies shipping the guard and its opt-in default. The design choices inside that
+entry (holdback size, sync point, in-process detectors only) were not put to you separately.
