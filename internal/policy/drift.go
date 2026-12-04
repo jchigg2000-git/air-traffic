@@ -50,7 +50,9 @@ func RefreshDrift(st *store.Store, ts time.Time) {
 // force, and a restart of that gateway would drop to a third posture). That
 // third posture — a gateway enforcing its built-in default because it holds
 // no policy either — is the same warning: the control plane says nothing is
-// applied while traffic is still being gated.
+// applied while traffic is still being gated. With a policy applied, a gateway
+// still on that built-in default after policyTakeGrace is a warning too
+// (PIVOT-13b): its pulls keep failing, so the policy is not what it enforces.
 func gatewayDrift(st *store.Store, ts time.Time) []model.DriftRecord {
 	expected := false
 	pol := st.GetPolicy()
@@ -59,9 +61,11 @@ func gatewayDrift(st *store.Store, ts time.Time) []model.DriftRecord {
 			expected = b.PIIRedaction != "off"
 		}
 	}
-	var splitBrain []model.EnforcementReport
+	var splitBrain, notTaking []model.EnforcementReport
 	if pol == nil {
 		splitBrain = enforcingWithoutPolicy(st)
+	} else {
+		notTaking = notTakingPolicy(st, pol.AppliedAt, ts)
 	}
 	var records []model.DriftRecord
 	for _, a := range st.ListAdapters() {
@@ -90,6 +94,19 @@ func gatewayDrift(st *store.Store, ts time.Time) []model.DriftRecord {
 							", which neither side chose. Apply a policy to set it"
 					}
 					records = append(records, d)
+					emitGatewayDriftObs(st, a, c, "amber", "warning", ts)
+				}
+				if rep, ok := firstListing(notTaking, a.ID, c.Key); ok {
+					records = append(records, model.DriftRecord{
+						Vendor: a.ID, Capability: c.Key, Plane: c.Plane, Surface: c.Disposition,
+						Declared: "policy applied (baseline " + pol.Baseline + ")",
+						Actual:   "gateway enforcing its built-in default (action " + rep.Action + ")",
+						Severity: "warning",
+						Message: "gateway " + rep.GatewayID + " has not taken the applied policy (baseline " + pol.Baseline +
+							") for over " + policyTakeGrace.String() + "; it is enforcing " + c.Key + " with its built-in default action " +
+							rep.Action + ", which neither side chose. Its policy pulls are failing: check that gateway's log",
+						DetectedAt: ts,
+					})
 					emitGatewayDriftObs(st, a, c, "amber", "warning", ts)
 				}
 				continue
@@ -129,6 +146,43 @@ func enforcingWithoutPolicy(st *store.Store) []model.EnforcementReport {
 	var out []model.EnforcementReport
 	for _, rep := range st.ListGatewayEnforcement() {
 		if (rep.PolicyBaseline != "" || rep.ActionDefaulted) && rep.At.After(cutoff) {
+			out = append(out, rep)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].GatewayID < out[j].GatewayID })
+	return out
+}
+
+// policyTakeGrace is how long a gateway may report ActionDefaulted while a
+// policy is applied before that is drift (PIVOT-13b). A gateway is briefly
+// in that state by design: from boot until its first pull, and from a first
+// apply until its next pull (GATEWAY_POLICY_PULL_INTERVAL, 15s by default; a
+// failed pull retries within 2s), plus up to one heartbeat interval before
+// the heartbeat says so. Two minutes is eight default pull intervals.
+// CLAUDE-ORIGIN: a gateway configured to pull less often than this can raise
+// the warning for up to one interval after a policy is first applied.
+const policyTakeGrace = 2 * time.Minute
+
+// notTakingPolicy returns the fresh heartbeats that have reported
+// ActionDefaulted for longer than policyTakeGrace, counted from when the
+// policy was applied if that is later, sorted by gateway id. Freshness is
+// wall-clock, as in enforcingWithoutPolicy; the grace is measured against
+// ts, the time drift is computed for.
+func notTakingPolicy(st *store.Store, appliedAt, ts time.Time) []model.EnforcementReport {
+	cutoff := time.Now().UTC().Add(-model.GatewayStaleAfter)
+	var out []model.EnforcementReport
+	for _, rep := range st.ListGatewayEnforcement() {
+		if !rep.ActionDefaulted || !rep.At.After(cutoff) {
+			continue
+		}
+		since, ok := st.GatewayDefaultedSince(rep.GatewayID)
+		if !ok {
+			continue
+		}
+		if appliedAt.After(since) {
+			since = appliedAt
+		}
+		if ts.Sub(since) > policyTakeGrace {
 			out = append(out, rep)
 		}
 	}

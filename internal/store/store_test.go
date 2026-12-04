@@ -73,6 +73,42 @@ func TestObservationsAndDrift(t *testing.T) {
 // A spine-key holder can mint gateway IDs at will; the heartbeat map must not
 // grow without bound, and the real gateway's stable ID must never be locked
 // out by a flood of forged ones.
+// The defaulted clock runs across an unbroken run of defaulted heartbeats,
+// stops when one is not, and starts over after a gap long enough to call the
+// gateway stale (it came back as a new boot). Evicting a gateway drops it.
+func TestGatewayDefaultedSince(t *testing.T) {
+	s := New()
+	t0 := time.Now().UTC().Add(-time.Hour)
+	beat := func(id string, at time.Time, defaulted bool) {
+		s.SetGatewayEnforcement(model.EnforcementReport{GatewayID: id, At: at, ActionDefaulted: defaulted})
+	}
+	beat("gw", t0, true)
+	beat("gw", t0.Add(15*time.Second), true)
+	if since, ok := s.GatewayDefaultedSince("gw"); !ok || !since.Equal(t0) {
+		t.Errorf("unbroken run: since %v, %v; want %v", since, ok, t0)
+	}
+	gap := t0.Add(15*time.Second + model.GatewayStaleAfter + time.Second)
+	beat("gw", gap, true)
+	if since, _ := s.GatewayDefaultedSince("gw"); !since.Equal(gap) {
+		t.Errorf("after a stale gap: since %v, want %v", since, gap)
+	}
+	beat("gw", gap.Add(15*time.Second), false)
+	if _, ok := s.GatewayDefaultedSince("gw"); ok {
+		t.Error("a heartbeat that is not defaulted did not stop the clock")
+	}
+	beat("gw", gap.Add(30*time.Second), true)
+	if since, _ := s.GatewayDefaultedSince("gw"); !since.Equal(gap.Add(30 * time.Second)) {
+		t.Errorf("a new defaulted run: since %v", since)
+	}
+
+	for i := 0; i < maxGatewayEnforce; i++ {
+		beat(fmt.Sprintf("other-%d", i), time.Now().UTC(), true)
+	}
+	if _, ok := s.GatewayDefaultedSince("gw"); ok {
+		t.Error("an evicted gateway kept its defaulted clock")
+	}
+}
+
 func TestSetGatewayEnforcementEvictsOldestWhenFull(t *testing.T) {
 	s := New()
 	base := time.Now().UTC().Add(-time.Hour)

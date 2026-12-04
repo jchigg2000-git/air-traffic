@@ -172,6 +172,86 @@ func TestGatewayDriftWarnsWhenGatewayEnforcesItsDefault(t *testing.T) {
 	}
 }
 
+// notTakingDrift returns the PIVOT-13b records: a policy is applied and a
+// gateway is still on its built-in default.
+func notTakingDrift(st *store.Store) []model.DriftRecord {
+	var out []model.DriftRecord
+	for _, d := range st.ListDrift() {
+		if d.Surface == model.DispProxyEnforced && strings.HasPrefix(d.Declared, "policy applied") {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// defaultedHeartbeats sends a defaulted gateway's heartbeats every 15s over
+// the span ending at end.
+func defaultedHeartbeats(st *store.Store, span time.Duration, end time.Time) {
+	for at := end.Add(-span); !at.After(end); at = at.Add(15 * time.Second) {
+		rep := enforcingHeartbeat("", at)
+		rep.Action, rep.ActionDefaulted = "mask", true
+		st.SetGatewayEnforcement(rep)
+	}
+}
+
+// The regression test for PIVOT-13b. A policy is applied, and a gateway
+// whose pulls keep failing (a baseline it cannot find, say) stays on its
+// built-in mask. Once that has lasted past the grace, it is drift; inside the
+// grace — a boot, or the first pull after an apply — it is not.
+func TestGatewayDriftWarnsWhenGatewayNeverTakesThePolicy(t *testing.T) {
+	st := store.New()
+	Apply(st, model.Policy{Baseline: "healthcare"})
+	now := time.Now().UTC()
+	defaultedHeartbeats(st, time.Minute, now)
+
+	RefreshDrift(st, now.Add(30*time.Second))
+	if got := notTakingDrift(st); len(got) != 0 {
+		t.Fatalf("inside the grace: %+v", got)
+	}
+
+	RefreshDrift(st, now.Add(policyTakeGrace+time.Second))
+	got := notTakingDrift(st)
+	if len(got) != 1 {
+		t.Fatalf("past the grace: records = %+v, want exactly one", got)
+	}
+	if d := got[0]; d.Vendor != "anthropic" || d.Capability != "pii_redaction" || d.Severity != "warning" ||
+		d.Declared != "policy applied (baseline healthcare)" || !strings.Contains(d.Message, "gw@test") {
+		t.Errorf("record = %+v", d)
+	}
+	if got := splitBrainDrift(st); len(got) != 0 {
+		t.Errorf("a policy is applied, so this is not split brain: %+v", got)
+	}
+
+	// The gateway takes the policy: the warning goes, and a later defaulted
+	// run (a restart) starts its own clock.
+	st.SetGatewayEnforcement(enforcingHeartbeat("healthcare", now))
+	RefreshDrift(st, now.Add(policyTakeGrace+time.Second))
+	if got := notTakingDrift(st); len(got) != 0 {
+		t.Errorf("after the policy was taken: %+v", got)
+	}
+	defaultedHeartbeats(st, 0, now)
+	RefreshDrift(st, now.Add(policyTakeGrace-time.Second))
+	if got := notTakingDrift(st); len(got) != 0 {
+		t.Errorf("a fresh defaulted run inside its grace: %+v", got)
+	}
+}
+
+// The grace counts from the later of the defaulted run's start and the
+// apply: a gateway that held no policy because none was applied gets a full
+// grace to pull the one just applied.
+func TestNotTakingPolicyCountsFromTheApply(t *testing.T) {
+	st := store.New()
+	now := time.Now().UTC()
+	defaultedHeartbeats(st, 10*time.Minute, now)
+	Apply(st, model.Policy{Baseline: "healthcare"}) // applied now, ten minutes into the run
+	if got := notTakingPolicy(st, st.GetPolicy().AppliedAt, now.Add(time.Minute)); len(got) != 0 {
+		t.Errorf("one minute after the apply: %+v", got)
+	}
+	if got := notTakingPolicy(st, st.GetPolicy().AppliedAt, now.Add(policyTakeGrace+time.Minute)); len(got) != 1 {
+		t.Errorf("past the grace after the apply: %+v", got)
+	}
+}
+
 func TestNoSplitBrainDriftWhenPolicyApplied(t *testing.T) {
 	st := store.New()
 	Apply(st, model.Policy{Baseline: "healthcare"})

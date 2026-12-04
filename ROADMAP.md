@@ -379,16 +379,6 @@ are **latency and success**.
   auto-remedy before PIVOT-9 exists**: alone it cannot separate "misconfigured" from "correctly
   blocking an app that genuinely sends PII", so an auto-unblock fires precisely when an app is
   sending the most PII.
-- ⬜ **PIVOT-13b** **A gateway that never takes an applied policy is not flagged.** Heartbeats now
-  carry `action_defaulted` (2026-12-04): the gateway takes its action from policy and holds none,
-  so it is enforcing its built-in `mask`. With no policy applied that raises the split-brain
-  warning (`internal/policy/drift.go`). With a policy applied it raises nothing, because a gateway
-  that has just booted is briefly in that state before its first pull; one whose pulls keep failing
-  (a baseline it cannot find, say) stays there silently. Flagging it needs a grace period so a
-  boot does not flap a warning. `CLAUDE-ORIGIN`. Note for upgrades: a gateway this new sends
-  `action_defaulted` in that state, and a control plane older than 2026-12-04 rejects the
-  heartbeat as carrying an unknown field (400) until the gateway takes a policy, so upgrade the
-  control plane first.
 
 ### §7.5 Tier 3 — per-user budget tuning (Copilot first)
 

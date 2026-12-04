@@ -41,7 +41,10 @@ type Store struct {
 	inferCaptures []model.InferenceCapture
 	gwReports     []model.GatewayRequestReport
 	gwEnforce     map[string]model.EnforcementReport
-	patternPack   model.PatternPack
+	// gwDefaultedSince is when each gateway's current unbroken run of
+	// heartbeats reporting ActionDefaulted began (see SetGatewayEnforcement).
+	gwDefaultedSince map[string]time.Time
+	patternPack      model.PatternPack
 
 	// Keystore (keystore.go). Unlike the rings above this is write-through to
 	// disk when keyFile is set — credentials must survive a restart.
@@ -62,12 +65,13 @@ type Store struct {
 // New builds a store seeded from the vendor catalog.
 func New() *Store {
 	s := &Store{
-		adapters:    make(map[string]model.Adapter),
-		credentials: make(map[string]model.Credential),
-		gwEnforce:   make(map[string]model.EnforcementReport),
-		apps:        make(map[string]model.App),
-		keys:        make(map[string]model.APIKey),
-		nextCallID:  1, nextObsID: 1, nextEventID: 1, nextDriftID: 1, nextInferID: 1,
+		adapters:         make(map[string]model.Adapter),
+		credentials:      make(map[string]model.Credential),
+		gwEnforce:        make(map[string]model.EnforcementReport),
+		gwDefaultedSince: make(map[string]time.Time),
+		apps:             make(map[string]model.App),
+		keys:             make(map[string]model.APIKey),
+		nextCallID:       1, nextObsID: 1, nextEventID: 1, nextDriftID: 1, nextInferID: 1,
 	}
 	s.seed()
 	return s

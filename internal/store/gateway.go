@@ -104,8 +104,31 @@ func (s *Store) SetGatewayEnforcement(r model.EnforcementReport) {
 			}
 		}
 		delete(s.gwEnforce, oldestID)
+		delete(s.gwDefaultedSince, oldestID)
+	}
+	// How long has this gateway been on its built-in default? The clock
+	// starts at the first heartbeat of an unbroken run that reports it, and
+	// restarts after a gap long enough to call the gateway stale: a gateway
+	// that comes back is a new boot, which is briefly defaulted by design.
+	prev, known := s.gwEnforce[r.GatewayID]
+	_, running := s.gwDefaultedSince[r.GatewayID]
+	switch {
+	case !r.ActionDefaulted:
+		delete(s.gwDefaultedSince, r.GatewayID)
+	case !running || !known || !prev.ActionDefaulted || r.At.Sub(prev.At) > model.GatewayStaleAfter:
+		s.gwDefaultedSince[r.GatewayID] = r.At
 	}
 	s.gwEnforce[r.GatewayID] = r
+}
+
+// GatewayDefaultedSince returns when the gateway's current run of heartbeats
+// reporting ActionDefaulted began, and false when its last heartbeat did not
+// report it.
+func (s *Store) GatewayDefaultedSince(gatewayID string) (time.Time, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	since, ok := s.gwDefaultedSince[gatewayID]
+	return since, ok
 }
 
 // GatewayEnforcement reports whether any gateway is (or ever was) enforcing

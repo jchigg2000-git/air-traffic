@@ -283,6 +283,18 @@ keystore UI. And revocation is
 throughout and is still required at boot; keystore-issued keys are additive, and legacy callers
 report as app `env`.
 
+**When the two halves disagree about policy, drift says so.** A gateway with
+`GATEWAY_REDACT_ACTION=per_policy` reports in its heartbeat the baseline it pulled, or
+`action_defaulted` when it holds none and is enforcing its built-in `mask`. `/api/drift` raises a
+warning when the control plane has no policy applied while a gateway is still enforcing one, or
+its default; and when a policy *is* applied but a gateway has reported `action_defaulted` for more
+than two minutes (counted from the apply if that is later) — its pulls are failing, a baseline it
+cannot find, say. The two minutes cover a boot and the first pull after an apply, so those do not
+flap a warning; a gateway set to pull less often than that can raise it for up to one interval
+after a first apply. Upgrade the control plane before the gateways: one older than 2026-12-04
+rejects a heartbeat carrying `action_defaulted` (an unknown field, `400`) until the gateway takes
+a policy.
+
 **What survives a restart, and what deliberately doesn't.** Three things persist to
 `AIRTRAFFIC_DATA_DIR` (the `harness-data` volume): the keystore (`keys.json` — issued credentials
 are not reconstructible), the **applied policy** (`policy.json` — the gateway is already enforcing
