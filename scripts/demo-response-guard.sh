@@ -120,6 +120,7 @@ python3 -c 'import json,sys; print("    " + json.load(open(sys.argv[1]))["conten
 
 OFF_TEXT=$(text "$WORK/off.sse")
 MASK_TEXT=$(text "$WORK/mask.sse")
+BLOCK_TEXT=$(text "$WORK/block.sse")
 VALUES=("900-12-3456" "4111 1111 1111 1111" "dana.reyes@example.org" "415-555-0132")
 
 echo
@@ -137,8 +138,11 @@ check "guard on : four typed placeholders in its place" \
 check "guard on : the order-number lookalike ORD-123-45-6789 is untouched" '[[ "$MASK_TEXT" == *"ORD-123-45-6789"* ]]'
 check "guard on : stream still ends message_delta → message_stop" \
   '[ "$(grep -c "^event: message_stop" "$WORK/mask.sse")" = 1 ] && [ "$(grep -c "^event: message_delta" "$WORK/mask.sse")" = 1 ]'
+# Checked on the reassembled text, not the raw events: with 5-byte deltas no
+# single event holds even the SSN's first five characters, so a grep of the
+# raw stream could never fail.
 check "block    : stream cut with an in-band error before the first value" \
-  'grep -q "^event: error" "$WORK/block.sse" && ! grep -q "900-1" "$WORK/block.sse"'
+  'grep -q "^event: error" "$WORK/block.sse" && [[ "$BLOCK_TEXT" != *"900-1"* ]]'
 
 sleep 2.5 # one report push (GATEWAY_OBS_PUSH_INTERVAL=1s) and a heartbeat
 
