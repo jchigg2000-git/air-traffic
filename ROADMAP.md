@@ -198,14 +198,20 @@ budget) · Appendix
   `CLAUDE-ORIGIN`: built unattended, and every item below is an agent's reading of what is
   missing, not an owner requirement.
   **Marked 🔶 because** it has only ever met the synthetic upstream and httptest stubs — no real
-  Anthropic or OpenAI-compatible stream has gone through it, and real streams carry event types
-  (`ping`, `citations_delta`, vendor extensions) the tests do not.
+  Anthropic or OpenAI-compatible stream has gone through it. `ping` and `citations_delta` are now
+  in the tests (shapes from Anthropic's citations docs, 2026-12-04), but other real event types and
+  vendor extensions are not.
   - **No NER on replies.** In-process detectors only, so `PERSON_NAME` / `ADDRESS` in a reply go
     through. Doing it needs sentence-boundary buffering and a per-window sidecar budget — a
     time-to-first-token decision, which is an owner call.
   - **Tool-call arguments and reasoning deltas are unguarded** (`input_json_delta`,
     `tool_calls[].function.arguments`, `thinking` / `reasoning`). Guarding arguments means
     buffering the whole call and walking its string leaves, as the request side does.
+  - **Server-tool result blocks are unguarded.** Anthropic's docs describe a `web_fetch_tool_result`
+    whose content carries the fetched page as a `document` block, relayed in one
+    `content_block_start`; nothing scans it. Citations quoting such a page are scanned (their
+    `cited_text`), the page itself is not. Whether it is worth scanning a whole page per fetch is
+    unmeasured, and the shape has not been checked against a real stream.
   - **The harness does not score it.** `response_leaks` is still the informational count of
     request-side misses echoed back (`internal/harness/score.go`); harness replies never originate
     a value. A response-side recall number needs generated items whose *reply* carries the truth

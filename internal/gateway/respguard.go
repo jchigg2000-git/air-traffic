@@ -382,16 +382,39 @@ func anthropicGuardJSON(g *responseGuard, doc map[string]any) (changed bool) {
 		if !ok || bm["type"] != "text" {
 			continue
 		}
-		text, ok := bm["text"].(string)
-		if !ok {
-			continue
+		if text, ok := bm["text"].(string); ok {
+			if out := g.whole(anthropicTextPath(i), text); out != text {
+				bm["text"] = out
+				changed = true
+			}
 		}
-		if out := g.whole(anthropicTextPath(i), text); out != text {
-			bm["text"] = out
-			changed = true
+		cites, _ := bm["citations"].([]any)
+		for j, c := range cites {
+			cm, _ := c.(map[string]any)
+			changed = guardCitedText(g, i, j, cm) || changed
 		}
 	}
 	return changed
+}
+
+// guardCitedText scans one Anthropic citation's cited_text. A citation quotes
+// its source verbatim — a fetched page, a search result, a document — so
+// relaying it beside a masked text block would hand back exactly what the mask
+// removed (the logprobs argument). It always arrives whole, in one event, so
+// it needs no holdback. Every location type (char, page, content block, search
+// result, web search) carries cited_text; nothing else in a citation is
+// scanned.
+func guardCitedText(g *responseGuard, block, n int, citation map[string]any) bool {
+	cited, ok := citation["cited_text"].(string)
+	if !ok || cited == "" {
+		return false
+	}
+	out := g.whole(anthropicCitationPath(block, n), cited)
+	if out == cited {
+		return false
+	}
+	citation["cited_text"] = out
+	return true
 }
 
 func openAIGuardJSON(g *responseGuard, doc map[string]any) (changed bool) {
@@ -422,7 +445,10 @@ func openAIGuardJSON(g *responseGuard, doc map[string]any) (changed bool) {
 // unstreamed one name the same field the same way, so a consumer of the
 // report never needs to know which it was.
 func anthropicTextPath(index int) string { return fmt.Sprintf("content[%d].text", index) }
-func openAITextPath(index int) string    { return fmt.Sprintf("choices[%d].message.content", index) }
+func anthropicCitationPath(block, n int) string {
+	return fmt.Sprintf("content[%d].citations[%d].cited_text", block, n)
+}
+func openAITextPath(index int) string { return fmt.Sprintf("choices[%d].message.content", index) }
 
 // dropLogprobs removes a choice's logprobs. They restate the reply token by
 // token, so relaying them beside a masked reply would hand back exactly the
@@ -703,7 +729,15 @@ func (s *Server) relayGuardedStream(w http.ResponseWriter, body io.Reader, d dia
 // same fields: thinking/signature deltas (server-signed) and input_json_delta
 // (a partial JSON document — masking a bare number inside it would corrupt
 // the tool call the caller is about to parse).
-type anthropicEventGuard struct{ g *responseGuard }
+//
+// Citations are guarded: a citations_delta carries one whole citation whose
+// cited_text quotes the source (see guardCitedText).
+type anthropicEventGuard struct {
+	g *responseGuard
+	// cites counts the citations seen per content block, so a streamed
+	// citation is reported under the same path the unstreamed reply uses.
+	cites map[int]int
+}
 
 func (a *anthropicEventGuard) event(ev map[string]any) (before [][]byte, changed bool) {
 	index := jsonInt(ev["index"])
@@ -711,15 +745,28 @@ func (a *anthropicEventGuard) event(ev map[string]any) (before [][]byte, changed
 	switch ev["type"] {
 	case "content_block_start":
 		block, _ := ev["content_block"].(map[string]any)
-		if text, ok := block["text"].(string); ok && block["type"] == "text" && text != "" {
-			block["text"] = a.g.push(path, index, text)
-			return nil, true
+		if block["type"] != "text" {
+			break
 		}
+		cites, _ := block["citations"].([]any)
+		for _, c := range cites {
+			cm, _ := c.(map[string]any)
+			changed = a.citation(index, cm) || changed
+		}
+		if text, ok := block["text"].(string); ok && text != "" {
+			block["text"] = a.g.push(path, index, text)
+			changed = true
+		}
+		return nil, changed
 	case "content_block_delta":
 		delta, _ := ev["delta"].(map[string]any)
 		if text, ok := delta["text"].(string); ok && delta["type"] == "text_delta" {
 			delta["text"] = a.g.push(path, index, text)
 			return nil, true
+		}
+		if delta["type"] == "citations_delta" {
+			cm, _ := delta["citation"].(map[string]any)
+			return nil, a.citation(index, cm)
 		}
 	case "content_block_stop":
 		if rest := a.g.flush(path); rest != "" {
@@ -732,6 +779,15 @@ func (a *anthropicEventGuard) event(ev map[string]any) (before [][]byte, changed
 		return a.finish(), false
 	}
 	return nil, false
+}
+
+func (a *anthropicEventGuard) citation(block int, cm map[string]any) bool {
+	if a.cites == nil {
+		a.cites = map[int]int{}
+	}
+	n := a.cites[block]
+	a.cites[block] = n + 1
+	return guardCitedText(a.g, block, n, cm)
 }
 
 func (a *anthropicEventGuard) finish() [][]byte {

@@ -371,6 +371,80 @@ func TestResponseGuardUnstreamedReply(t *testing.T) {
 	})
 }
 
+// A citation quotes its source verbatim (a fetched page, a search result), so
+// its cited_text is the reply's text too. Shapes are the documented ones: a
+// citations_delta carries one whole citation; an unstreamed text block carries
+// a citations array.
+func TestResponseGuardMasksCitedText(t *testing.T) {
+	const (
+		said  = "The record on file confirms the customer's identity. "
+		cited = "Customer Dana Reyes, SSN 900-12-3456, verified in person."
+		path  = "content[0].citations[0].cited_text"
+	)
+	citation := map[string]any{"type": "char_location", "cited_text": cited,
+		"document_index": 0, "document_title": "Intake form", "start_char_index": 0, "end_char_index": len(cited)}
+	check := func(t *testing.T, body string, a RequestAudit) {
+		t.Helper()
+		if strings.Contains(body, "900-12-3456") {
+			t.Errorf("cited_text carried the SSN to the caller: %s", body)
+		}
+		if !strings.Contains(body, `"cited_text":"Customer Dana Reyes, SSN [SSN], verified in person."`) ||
+			!strings.Contains(body, `"document_title":"Intake form"`) {
+			t.Errorf("citation not masked in place, or its other fields lost: %s", body)
+		}
+		if a.ResponseAction != actionMask || len(a.ResponseRedactions) != 1 ||
+			a.ResponseRedactions[0].Path != path || cited[a.ResponseRedactions[0].Start:a.ResponseRedactions[0].End] != "900-12-3456" {
+			t.Errorf("report = %+v", a.ResponseRedactions)
+		}
+	}
+
+	t.Run("streamed citations_delta", func(t *testing.T) {
+		var b strings.Builder
+		ev := func(name string, payload any) {
+			data, _ := json.Marshal(payload)
+			fmt.Fprintf(&b, "event: %s\ndata: %s\n\n", name, data)
+		}
+		ev("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_1"}})
+		ev("ping", map[string]any{"type": "ping"})
+		ev("content_block_start", map[string]any{"type": "content_block_start", "index": 0,
+			"content_block": map[string]any{"type": "text", "text": "", "citations": []any{}}})
+		ev("content_block_delta", map[string]any{"type": "content_block_delta", "index": 0,
+			"delta": map[string]any{"type": "text_delta", "text": said}})
+		ev("content_block_delta", map[string]any{"type": "content_block_delta", "index": 0,
+			"delta": map[string]any{"type": "citations_delta", "citation": citation}})
+		ev("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
+		ev("message_stop", map[string]any{"type": "message_stop"})
+
+		gw := guardedGateway(t, sseUpstream(t, b.String()).URL, "mask", discardLogger())
+		srv := httptest.NewServer(gw.Routes())
+		defer srv.Close()
+		resp := postMessages(t, srv.URL, cleanStreamRequest)
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if text, _ := anthropicStreamText(t, string(raw)); text != said {
+			t.Errorf("text = %q", text)
+		}
+		check(t, string(raw), gw.audits.drain()[0])
+	})
+
+	t.Run("unstreamed citations array", func(t *testing.T) {
+		reply, _ := json.Marshal(map[string]any{"id": "msg_1", "type": "message", "role": "assistant",
+			"content": []any{map[string]any{"type": "text", "text": said, "citations": []any{citation}}}})
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(reply)
+		}))
+		defer up.Close()
+		gw := guardedGateway(t, up.URL, "mask", discardLogger())
+		srv := httptest.NewServer(gw.Routes())
+		defer srv.Close()
+		resp := postMessages(t, srv.URL, `{"model":"claude-test","messages":[{"role":"user","content":"look up the customer"}]}`)
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		check(t, string(body), gw.audits.drain()[0])
+	})
+}
+
 // The OpenAI dialect: text in choices[].delta.content, released by the finish
 // chunk, terminated by [DONE]; logprobs would restate the masked text.
 func TestResponseGuardOpenAIStream(t *testing.T) {

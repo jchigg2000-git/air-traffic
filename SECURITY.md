@@ -66,7 +66,8 @@ Three properties are worth knowing before you deploy it:
   scans replies — streamed ones through a holdback window, so a value split across SSE deltas is
   still caught — under the same action as the request. It is narrower than the request filter on
   purpose: in-process detectors only (no NER, so names and addresses in a reply go through), text
-  fields only (tool-call arguments and reasoning deltas are relayed as-is), and a value longer than
+  fields and citations' `cited_text` only (tool-call arguments, reasoning deltas and server-tool
+  result blocks are relayed as-is), and a value longer than
   `GATEWAY_RESPONSE_HOLDBACK_BYTES` can have its head released before it is recognized. A blocked
   stream is cut, not recalled. See README, "The other direction: the response guard".
 - **Redaction happens before the upstream call, and the upstream sees the redacted text.** What

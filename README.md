@@ -472,7 +472,10 @@ never waved through silently.
   are partial JSON documents and are relayed as they come — masking a bare number inside one would
   corrupt the call the caller is about to parse — as are `thinking` / `reasoning` deltas. OpenAI
   `logprobs` are *removed* beside a guarded reply, because they restate the masked text token by
-  token.
+  token. Anthropic citations are *scanned*: each `cited_text` (in a `citations_delta`, or a text
+  block's `citations` array) quotes its source verbatim and arrives whole, so it is masked in place
+  and reported under `content[N].citations[M].cited_text`. Server-tool result blocks
+  (`web_fetch_tool_result` and the like) are relayed as they come.
 - **A blocked stream is cut, not recalled.** Text delivered before the detection stays delivered.
 - **Off by default, and it claims nothing in the catalog.** The heartbeat reports
   `response_guard` and `response_holdback_bytes`, and `/api/gateway/status` shows them, but no
