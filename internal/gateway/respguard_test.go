@@ -956,6 +956,63 @@ func TestResponseGuardCutRunIsMarked(t *testing.T) {
 	}
 }
 
+// Finished tool calls waiting behind a text tail count against the cap
+// until they go out. They once did not: a reply of tool call after tool
+// call behind "SSN 900-12-" was held whole, however large, and never marked.
+func TestResponseGuardFinishedToolCallsCountAgainstTheCap(t *testing.T) {
+	defer func(was int) { maxHeldEventBytes = was }(maxHeldEventBytes)
+	maxHeldEventBytes = 4 << 10
+	blocks := []string{"The number on file is SSN 900-12-"}
+	for range 20 {
+		blocks = append(blocks, `tool:lookup:{"q":"`+strings.Repeat("x", 1<<10)+`"}`)
+	}
+	blocks = append(blocks, "3456, per the intake form.")
+	stream := strings.ReplaceAll(anthropicBlocksSSE(blocks, 512), "event: ping\ndata: {\"type\":\"ping\"}\n\n", "")
+
+	g := &responseGuard{
+		chain:  &detect.Chain{Detectors: []detect.Detector{detect.NewRegex()}},
+		action: actionMask, holdback: 64, channels: map[string]*textChannel{},
+	}
+	eg := &anthropicEventGuard{g: g}
+	sg := &sseGuard{g: g, eg: eg}
+	in, sent, most := 0, 0, 0
+	for _, ev := range sseEvents(stream) {
+		in += len(ev)
+		sent += len(sg.feed([]byte(ev)))
+		most = max(most, in-sent)
+	}
+	sg.end()
+	if most > 3*maxHeldEventBytes || !g.runCut || eg.heldBytes != 0 {
+		t.Errorf("held up to %d bytes against a %d-byte cap (runCut=%v, heldBytes left %d)",
+			most, maxHeldEventBytes, g.runCut, eg.heldBytes)
+	}
+}
+
+// A reply whose held events cross the cap only as its content ends is not
+// cut: message_delta ends the run anyway, so nothing is scanned in halves and
+// the reply is not marked.
+func TestResponseGuardCapAtTheEndIsNoCut(t *testing.T) {
+	defer func(was int) { maxHeldEventBytes = was }(maxHeldEventBytes)
+	maxHeldEventBytes = 4 << 10
+	g := &responseGuard{
+		chain:  &detect.Chain{Detectors: []detect.Detector{detect.NewRegex()}},
+		action: actionMask, holdback: 64, channels: map[string]*textChannel{},
+	}
+	eg := &anthropicEventGuard{g: g}
+	sg := &sseGuard{g: g, eg: eg}
+	head := sseEvents(anthropicBlocksSSE([]string{"Your reference is SSN 900-12-3456"}, 5))
+	for _, ev := range head[:len(head)-3] { // up to the block's stop; drop ping, message_delta, message_stop
+		sg.feed([]byte(ev))
+	}
+	for eg.heldBytes <= maxHeldEventBytes {
+		sg.feed([]byte("event: ping\ndata: {\"type\":\"ping\"}\n\n"))
+	}
+	out := string(sg.feed([]byte(head[len(head)-2]))) + string(sg.feed([]byte(head[len(head)-1])))
+	if g.runCut || strings.Contains(out, "900-12-3456") {
+		t.Errorf("runCut=%v at a cap crossed by message_delta; out %.200s", g.runCut, out)
+	}
+}
+
 // The cap on a tool call's input counts the input. It used to count every
 // held delta's SSE framing too, so a 1 MB input sent four bytes at a time
 // (about 130 bytes of framing per four of input) was given up on long before

@@ -463,7 +463,8 @@ the input is kept while it arrives, not each delta's framing, so the 4 MB cap is
 however finely the vendor cuts it. Input that does not parse is scanned as one text. A call whose
 input alone is more than 4 MB goes out unscanned, and the reply is marked unguardable like an
 oversized event. The cost: a tool call reaches the caller when its block stops, in one delta, and,
-after text, not before the next text block's first holdback. Under `detect` nothing is held.
+after text, not before the next text block's first holdback. Under `detect` the vendor's events go
+out as they come; only a tool input over 4 MB still makes the reply unguardable.
 
 **What it does to the wire.** Events that carry no guarded text pass byte-for-byte. A text delta
 is re-encoded with only its text replaced, one out for one in, plus one closing delta per text

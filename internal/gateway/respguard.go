@@ -1098,7 +1098,13 @@ func (a *anthropicEventGuard) event(ev map[string]any) (before [][]byte, changed
 	a.take = nil
 	var ended [][]byte
 	if a.heldBytes > maxHeldEventBytes {
-		ended = a.overflow()
+		// An event that ends the reply's content ends the run anyway: no cut.
+		switch ev["type"] {
+		case "message_delta", "message_stop", "error":
+			ended = a.overflow(false)
+		default:
+			ended = a.overflow(true)
+		}
 	}
 	defer func() { before = append(ended, before...) }()
 	index := jsonInt(ev["index"])
@@ -1171,8 +1177,8 @@ func (a *anthropicEventGuard) event(ev map[string]any) (before [][]byte, changed
 // across this point is then scanned in two halves, so if the run still held
 // text the reply is marked (runCut). If a tool call's input is still what
 // holds the queue past the cap, that call goes out unscanned.
-func (a *anthropicEventGuard) overflow() [][]byte {
-	if ch, ok := a.g.channels[anthropicTextRun]; ok && ch.pending != "" {
+func (a *anthropicEventGuard) overflow(cuts bool) [][]byte {
+	if ch, ok := a.g.channels[anthropicTextRun]; ok && cuts && ch.pending != "" {
 		a.g.runCut = true
 	}
 	a.place(a.g.flushPieces(anthropicTextRun), "")
@@ -1185,6 +1191,7 @@ func (a *anthropicEventGuard) overflow() [][]byte {
 			t.ready = true
 			if t.queued {
 				t.out = anthropicInputDelta(index, raw)
+				a.heldBytes += len(t.out)
 			}
 			a.unscanned[index] = true
 			delete(a.tools, index)
@@ -1210,6 +1217,7 @@ func (a *anthropicEventGuard) closeTool(t *toolCall) {
 		out = raw
 	}
 	t.out = anthropicInputDelta(t.index, out)
+	a.heldBytes += len(t.out) // held until it reaches the head of the queue
 }
 
 func (a *anthropicEventGuard) closeTools() {
@@ -1272,6 +1280,7 @@ func (a *anthropicEventGuard) drain() [][]byte {
 				return out
 			}
 			out = append(out, w.tool.out)
+			a.heldBytes -= len(w.tool.out)
 			w.tool.out = nil
 		default:
 			out = append(out, w.ev)
