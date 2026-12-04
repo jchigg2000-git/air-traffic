@@ -445,36 +445,239 @@ func TestResponseGuardMasksCitedText(t *testing.T) {
 	})
 }
 
-// KNOWN GAP, pinned so a fix has to update the docs (ROADMAP GATEWAY-8, README
-// "Text only"). Each text block is its own channel, and citations split a reply
-// into many blocks, so a value that ends one block and continues in the next
-// is in neither and goes out whole. When the window carries across blocks,
-// this test fails: invert it into the regression test.
-func TestResponseGuardValueSplitAcrossTextBlocksLeaks(t *testing.T) {
+// anthropicBlocksSSE renders an Anthropic stream with one text block per
+// entry of blocks, each cut every chunk bytes, and a ping between blocks. An
+// entry starting with "tool:" is a tool_use block instead.
+func anthropicBlocksSSE(blocks []string, chunk int) string {
 	var b strings.Builder
 	ev := func(name string, payload any) {
 		data, _ := json.Marshal(payload)
 		fmt.Fprintf(&b, "event: %s\ndata: %s\n\n", name, data)
 	}
 	ev("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_1"}})
-	for i, text := range []string{"The number on file is SSN 900-12-", "3456, per the intake form."} {
+	for i, text := range blocks {
+		if name, ok := strings.CutPrefix(text, "tool:"); ok {
+			ev("content_block_start", map[string]any{"type": "content_block_start", "index": i,
+				"content_block": map[string]any{"type": "tool_use", "id": "toolu_1", "name": name, "input": map[string]any{}}})
+			ev("content_block_delta", map[string]any{"type": "content_block_delta", "index": i,
+				"delta": map[string]any{"type": "input_json_delta", "partial_json": `{"q":"x"}`}})
+			ev("content_block_stop", map[string]any{"type": "content_block_stop", "index": i})
+			continue
+		}
 		ev("content_block_start", map[string]any{"type": "content_block_start", "index": i,
 			"content_block": map[string]any{"type": "text", "text": ""}})
-		ev("content_block_delta", map[string]any{"type": "content_block_delta", "index": i,
-			"delta": map[string]any{"type": "text_delta", "text": text}})
+		for j := 0; j < len(text); j += chunk {
+			ev("content_block_delta", map[string]any{"type": "content_block_delta", "index": i,
+				"delta": map[string]any{"type": "text_delta", "text": text[j:min(j+chunk, len(text))]}})
+		}
 		ev("content_block_stop", map[string]any{"type": "content_block_stop", "index": i})
+		ev("ping", map[string]any{"type": "ping"})
 	}
+	ev("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn"}})
 	ev("message_stop", map[string]any{"type": "message_stop"})
+	return b.String()
+}
 
-	gw := guardedGateway(t, sseUpstream(t, b.String()).URL, "mask", discardLogger())
+// anthropicFraming checks that a stream is still one a client can follow —
+// blocks open in order, every delta lands in the open block, each opened
+// block closes before the next opens, and the message ends after the last —
+// and returns the displayed text of each block.
+func anthropicFraming(t *testing.T, raw string) map[int]string {
+	t.Helper()
+	texts := map[int]string{}
+	open, last, ended := -1, -1, false
+	for _, ev := range strings.Split(raw, "\n\n") {
+		if strings.TrimSpace(ev) == "" {
+			continue
+		}
+		var data string
+		for _, line := range strings.Split(ev, "\n") {
+			if rest, ok := strings.CutPrefix(line, "data: "); ok {
+				data = rest
+			}
+		}
+		var e struct {
+			Type  string `json:"type"`
+			Index int    `json:"index"`
+			Delta struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"delta"`
+		}
+		if err := json.Unmarshal([]byte(data), &e); err != nil {
+			t.Fatalf("malformed event %q: %v", ev, err)
+		}
+		if ended {
+			t.Fatalf("event %s after message_stop", e.Type)
+		}
+		switch e.Type {
+		case "content_block_start":
+			if open != -1 || e.Index != last+1 {
+				t.Fatalf("block %d opened while block %d open (last closed %d)", e.Index, open, last)
+			}
+			open = e.Index
+		case "content_block_delta":
+			if e.Index != open {
+				t.Fatalf("delta for block %d while block %d open", e.Index, open)
+			}
+			if e.Delta.Type == "text_delta" {
+				texts[e.Index] += e.Delta.Text
+			}
+		case "content_block_stop":
+			if e.Index != open {
+				t.Fatalf("stop for block %d while block %d open", e.Index, open)
+			}
+			open, last = -1, e.Index
+		case "message_delta", "message_stop":
+			if open != -1 {
+				t.Fatalf("%s while block %d open", e.Type, open)
+			}
+			ended = e.Type == "message_stop"
+		}
+	}
+	if !ended {
+		t.Fatalf("stream did not end with message_stop")
+	}
+	return texts
+}
+
+// guardAnthropicStream runs a stream through the guard directly, fed to it
+// feed bytes at a time, and returns what the caller would receive.
+func guardAnthropicStream(action, stream string, feed int) (string, *responseGuard) {
+	g := &responseGuard{
+		chain:  &detect.Chain{Detectors: []detect.Detector{detect.NewRegex()}},
+		action: action, holdback: 64, channels: map[string]*textChannel{},
+	}
+	sg := &sseGuard{g: g, eg: &anthropicEventGuard{g: g}}
+	var out []byte
+	for i := 0; i < len(stream); i += feed {
+		out = append(out, sg.feed([]byte(stream[i:min(i+feed, len(stream))]))...)
+	}
+	return string(append(out, sg.end()...)), g
+}
+
+func joinBlocks(texts map[int]string) string {
+	last := -1
+	for i := range texts {
+		last = max(last, i)
+	}
+	var b strings.Builder
+	for i := 0; i <= last; i++ {
+		b.WriteString(texts[i])
+	}
+	return b.String()
+}
+
+// The regression test for consecutive text blocks. Citations split a reply
+// into many text blocks, so "SSN 900-12-" can end one block and "3456" start
+// the next; each block alone holds nothing a detector recognizes. The run of
+// blocks is scanned as the one text a client displays.
+func TestResponseGuardValueSplitAcrossTextBlocks(t *testing.T) {
+	blocks := []string{"The number on file is SSN 900-12-", "3456, per the intake form."}
+	gw := guardedGateway(t, sseUpstream(t, anthropicBlocksSSE(blocks, 5)).URL, "mask", discardLogger())
 	srv := httptest.NewServer(gw.Routes())
 	defer srv.Close()
 	resp := postMessages(t, srv.URL, cleanStreamRequest)
 	raw, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	text, _ := anthropicStreamText(t, string(raw))
-	if !strings.Contains(text, "900-12-3456") || len(gw.audits.drain()[0].ResponseRedactions) != 0 {
-		t.Fatalf("a value split across text blocks no longer leaks (%q): the gap is closed, update ROADMAP GATEWAY-8 and README, and invert this test", text)
+
+	if strings.Contains(string(raw), "900-12-") || strings.Contains(string(raw), "3456") {
+		t.Fatalf("part of the split SSN reached the caller: %s", raw)
+	}
+	texts := anthropicFraming(t, string(raw))
+	// The placeholder sits where the value began; the block holding its
+	// tail loses the tail, so the joined text reads as one masked value.
+	if texts[0] != "The number on file is SSN [SSN]" || texts[1] != ", per the intake form." {
+		t.Errorf("blocks = %v", texts)
+	}
+	// One part per field, each located in the field it is in.
+	reds := gw.audits.drain()[0].ResponseRedactions
+	if len(reds) != 2 ||
+		reds[0].Path != "content[0].text" || blocks[0][reds[0].Start:reds[0].End] != "900-12-" ||
+		reds[1].Path != "content[1].text" || blocks[1][reds[1].Start:reds[1].End] != "3456" {
+		t.Errorf("redactions = %+v", reds)
+	}
+}
+
+// Wherever the block boundaries fall and however the deltas are cut, the run
+// of blocks masks exactly as a scan of the joined text does, and the stream
+// keeps the vendor's framing.
+func TestResponseGuardTextBlocksAgreeWithWholeText(t *testing.T) {
+	want := wholeTextMask(leakText)
+	for _, chunk := range []int{1, 7, 64} {
+		for p := 0; p <= len(leakText); p++ {
+			// Two blocks split at p, and three with a 3-byte block at p, the
+			// shape of a short cited phrase.
+			q := min(p+3, len(leakText))
+			for _, blocks := range [][]string{
+				{leakText[:p], leakText[p:]},
+				{leakText[:p], leakText[p:q], leakText[q:]},
+			} {
+				raw, _ := guardAnthropicStream(actionMask, anthropicBlocksSSE(blocks, chunk), 37)
+				texts := anthropicFraming(t, raw)
+				if got := joinBlocks(texts); got != want {
+					t.Fatalf("chunk %d, blocks %q:\n got: %q\nwant: %q", chunk, blocks, got, want)
+				}
+				for _, v := range leakValues {
+					if strings.Contains(raw, v) {
+						t.Fatalf("chunk %d, blocks %q: %q reached the caller", chunk, blocks, v)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Under block, nothing of the split value goes out before the cut. Under
+// detect, the stream is the vendor's, byte for byte, and both parts are
+// reported.
+func TestResponseGuardSplitAcrossBlocksBlockAndDetect(t *testing.T) {
+	stream := anthropicBlocksSSE([]string{"The number on file is SSN 900-12-", "3456, per the intake form."}, 4)
+
+	raw, g := guardAnthropicStream(actionBlock, stream, 11)
+	if strings.Contains(raw, "900-") || !strings.Contains(raw, "response blocked by gateway policy") ||
+		!strings.HasSuffix(raw, "\n\n") || !g.blocked {
+		t.Errorf("block: %s", raw)
+	}
+
+	raw, g = guardAnthropicStream(actionDetect, stream, 11)
+	if raw != stream || len(g.redactions) != 2 {
+		t.Errorf("detect altered the stream or missed the value: %d redactions", len(g.redactions))
+	}
+}
+
+// A run of text ends at a block of another type: the tool block's events are
+// not held behind the text, and text either side of it is scanned apart.
+// KNOWN GAP, pinned: a value split around a tool block goes through.
+func TestResponseGuardRunEndsAtToolBlock(t *testing.T) {
+	raw, g := guardAnthropicStream(actionMask, anthropicBlocksSSE([]string{"SSN 900-12-", "tool:lookup", "3456 on file."}, 3), 9)
+	texts := anthropicFraming(t, raw)
+	if joinBlocks(texts) != "SSN 900-12-3456 on file." || len(g.redactions) != 0 {
+		t.Errorf("a value split around a tool block is now caught (%v): update README and ROADMAP GATEWAY-8", texts)
+	}
+}
+
+// The unstreamed reply scans consecutive text blocks as one text, too.
+func TestResponseGuardUnstreamedSplitAcrossTextBlocks(t *testing.T) {
+	doc, _ := decodeObject([]byte(`{"content":[` +
+		`{"type":"text","text":"The number on file is SSN 900-12-"},` +
+		`{"type":"text","text":"3456, per the intake form. Call 415-555-"},` +
+		`{"type":"tool_use","id":"t","name":"x","input":{}},` +
+		`{"type":"text","text":"0132 later."}]}`))
+	g := &responseGuard{chain: &detect.Chain{Detectors: []detect.Detector{detect.NewRegex()}},
+		action: actionMask, holdback: 64, channels: map[string]*textChannel{}}
+	if !anthropicGuardJSON(g, doc) {
+		t.Fatal("reply not changed")
+	}
+	var got []string
+	for _, b := range doc["content"].([]any) {
+		if text, ok := b.(map[string]any)["text"].(string); ok {
+			got = append(got, text)
+		}
+	}
+	want := []string{"The number on file is SSN [SSN]", ", per the intake form. Call 415-555-", "0132 later."}
+	if strings.Join(got, "|") != strings.Join(want, "|") || len(g.redactions) != 2 {
+		t.Errorf("blocks = %q, redactions = %+v", got, g.redactions)
 	}
 }
 

@@ -65,7 +65,8 @@ const (
 )
 
 // responseGuard is one request's response-side filter: the text channels of
-// the reply (one per content block / choice), and what was found in them.
+// the reply (one per OpenAI choice; one per run of consecutive Anthropic text
+// blocks), and what was found in them.
 type responseGuard struct {
 	chain    *detect.Chain
 	action   string // mask | block | detect
@@ -79,19 +80,53 @@ type responseGuard struct {
 	blocked bool
 }
 
-// textChannel is one reassembled text field of the reply.
+// textChannel is one reassembled run of reply text: a single field, or, for
+// Anthropic, a run of consecutive text blocks. A client shows those blocks as
+// one text, and citations split a reply into blocks at arbitrary points, so a
+// value can end one block and finish in the next. Scanning the run as one
+// text is what catches it.
 type textChannel struct {
-	path  string
-	index int
 	// ctx is a tail of the ORIGINAL text already released (never the masked
 	// form — the detector must see what the vendor sent), starting at a point
-	// where a fresh scan agrees with a scan of the whole field (syncPoint).
-	// pending is received and not yet released. released counts original
-	// bytes sent so far, which is what turns a window offset into an offset
-	// into the whole field.
-	ctx      string
-	pending  string
+	// where a fresh scan agrees with a scan of the whole text (syncPoint).
+	// pending is received and not yet released.
+	ctx     string
+	pending string
+	// fields are the reply fields pending's bytes belong to, oldest first.
+	// Their held counts add up to len(pending). Only the last can still be
+	// receiving text; an earlier one is a block that has ended with its tail
+	// still held.
+	fields []*heldField
+}
+
+// heldField is one reply field's share of a channel.
+type heldField struct {
+	path  string
+	index int
+	// held is how many bytes of the channel's pending text belong to this
+	// field. released counts this field's original bytes already sent, which
+	// is what turns a window offset into an offset into the field.
+	held     int
 	released int
+	ended    bool // no more text will arrive for it
+}
+
+// piece is released text for one field.
+type piece struct {
+	path  string
+	index int
+	text  string
+	// done: the field has ended and every byte of it has been released, so
+	// whatever the vendor sent after it may go out now.
+	done bool
+}
+
+func joinPieces(ps []piece) string {
+	var b strings.Builder
+	for _, p := range ps {
+		b.WriteString(p.text)
+	}
+	return b.String()
 }
 
 // responseGuardFor returns a guard for a reply to a request that resolved to
@@ -112,49 +147,99 @@ func (s *Server) responseGuardFor(action string) *responseGuard {
 	}
 }
 
-// push adds streamed text to a channel and returns what may be sent now.
-func (g *responseGuard) push(path string, index int, delta string) string {
-	ch, ok := g.channels[path]
+// add appends streamed text for one field to the channel named key and
+// returns what may be sent now. Text for a field other than the channel's
+// last one starts a new field and ends the previous one.
+func (g *responseGuard) add(key, path string, index int, delta string) []piece {
+	ch, ok := g.channels[key]
 	if !ok {
-		ch = &textChannel{path: path, index: index}
-		g.channels[path] = ch
+		ch = &textChannel{}
+		g.channels[key] = ch
+	}
+	var last *heldField
+	if n := len(ch.fields); n > 0 {
+		last = ch.fields[n-1]
+	}
+	if last == nil || last.ended || last.path != path {
+		if last != nil {
+			last.ended = true
+		}
+		last = &heldField{path: path, index: index}
+		ch.fields = append(ch.fields, last)
 	}
 	ch.pending += delta
+	last.held += len(delta)
 	return g.release(ch, false)
 }
 
-// flush ends a channel and returns everything it was still holding.
-func (g *responseGuard) flush(path string) string {
-	ch, ok := g.channels[path]
+// end marks the field at path finished. Its tail stays held — the next field
+// in the channel may yet complete a value it ends with — and comes out with
+// the next field's text or at flush. What end returns is only ever pieces
+// that became done.
+func (g *responseGuard) end(key, path string) []piece {
+	ch, ok := g.channels[key]
 	if !ok {
-		return ""
+		return nil
 	}
-	delete(g.channels, path)
+	for _, f := range ch.fields {
+		if f.path == path {
+			f.ended = true
+		}
+	}
+	return g.release(ch, false)
+}
+
+// push adds streamed text to a single-field channel and returns what may be
+// sent now.
+func (g *responseGuard) push(path string, index int, delta string) string {
+	return joinPieces(g.add(path, path, index, delta))
+}
+
+// flushPieces ends a channel and returns everything it was still holding.
+func (g *responseGuard) flushPieces(key string) []piece {
+	ch, ok := g.channels[key]
+	if !ok {
+		return nil
+	}
+	delete(g.channels, key)
+	for _, f := range ch.fields {
+		f.ended = true
+	}
 	return g.release(ch, true)
+}
+
+// flush is flushPieces for a single-field channel.
+func (g *responseGuard) flush(path string) string {
+	return joinPieces(g.flushPieces(path))
 }
 
 // whole scans a complete text field (an unstreamed reply) in one pass.
 func (g *responseGuard) whole(path string, text string) string {
-	return g.release(&textChannel{path: path, pending: text}, true)
+	ch := &textChannel{pending: text, fields: []*heldField{{path: path, held: len(text), ended: true}}}
+	return joinPieces(g.release(ch, true))
 }
 
-// open lists the channels still holding text, in a stable order.
-func (g *responseGuard) open() []*textChannel {
-	out := make([]*textChannel, 0, len(g.channels))
-	for _, ch := range g.channels {
-		out = append(out, ch)
+// open lists the keys of the channels still holding text, in a stable order.
+func (g *responseGuard) open() []string {
+	out := make([]string, 0, len(g.channels))
+	first := map[string]int{}
+	for key, ch := range g.channels {
+		out = append(out, key)
+		if len(ch.fields) > 0 {
+			first[key] = ch.fields[0].index
+		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].index < out[j].index })
+	sort.Slice(out, func(i, j int) bool { return first[out[i]] < first[out[j]] })
 	return out
 }
 
 // release scans the channel's window and returns the text that is safe to
 // send: everything up to the holdback, never cutting through a detected span.
-// final releases the lot — the field is complete, so nothing can still arrive
+// final releases the lot — the text is complete, so nothing can still arrive
 // to extend or overrule a match.
-func (g *responseGuard) release(ch *textChannel, final bool) string {
+func (g *responseGuard) release(ch *textChannel, final bool) []piece {
 	if g.blocked {
-		return ""
+		return nil
 	}
 	base := len(ch.ctx)
 	window := ch.ctx + ch.pending
@@ -162,15 +247,16 @@ func (g *responseGuard) release(ch *textChannel, final bool) string {
 	if !final {
 		cut -= g.holdback
 	}
-	if cut <= base {
-		return "" // nothing has aged out of the holdback yet
+
+	var spans []detect.Span
+	var raw []detect.Extent
+	if cut > base {
+		started := time.Now()
+		spans, raw = g.chain.ScanLocal(window)
+		g.scanTime += time.Since(started)
 	}
 
-	started := time.Now()
-	spans, raw := g.chain.ScanLocal(window)
-	g.scanTime += time.Since(started)
-
-	if !final {
+	if !final && cut > base {
 		for _, sp := range spans {
 			if sp.Start < cut && cut < sp.End {
 				// A match reaching into the holdback may still be growing, or
@@ -187,10 +273,10 @@ func (g *responseGuard) release(ch *textChannel, final bool) string {
 		for cut > base && cut < len(window) && !utf8.RuneStart(window[cut]) {
 			cut--
 		}
-		if cut <= base {
-			return ""
-		}
 	}
+	// Nothing has aged out of the holdback yet: release no text, but a field
+	// that ended with nothing held may still be done.
+	cut = max(cut, base)
 
 	var apply []detect.Span
 	for _, sp := range spans {
@@ -199,27 +285,88 @@ func (g *responseGuard) release(ch *textChannel, final bool) string {
 		}
 		// A match that began in already-released text is a value longer than
 		// the holdback: its head is gone. Mask and report what is left.
-		start := max(sp.Start, base)
-		g.redactions = append(g.redactions, Redaction{
-			Path: ch.path, Type: sp.Type,
-			Start: ch.released + start - base, End: ch.released + sp.End - base,
-			Detector: sp.Detector, Confidence: sp.Confidence,
-		})
-		apply = append(apply, detect.Span{Start: start - base, End: sp.End - base, Type: sp.Type})
-	}
-	if len(apply) > 0 && g.action == actionBlock {
-		g.blocked = true
-		return ""
+		sp.Start = max(sp.Start, base)
+		apply = append(apply, sp)
 	}
 
-	out := window[base:cut]
-	ch.released += len(out)
-	ch.ctx = window[syncPoint(window, raw, cut, g.holdback*maxHoldFactor):cut]
-	ch.pending = window[cut:]
-	if g.action == actionMask {
-		out = redact.Mask(out, apply)
+	pieces, found := ch.split(window, base, cut, apply, g.action == actionMask)
+	g.redactions = append(g.redactions, found...)
+	if len(found) > 0 && g.action == actionBlock {
+		g.blocked = true
+		return nil
 	}
-	return out
+	if cut > base {
+		ch.ctx = window[syncPoint(window, raw, cut, g.holdback*maxHoldFactor):cut]
+		ch.pending = window[cut:]
+	}
+	return pieces
+}
+
+// split hands window[base:cut] out to the fields it belongs to, masking (when
+// mask is set) and reporting each applied span in the field it falls in.
+//
+// A span that crosses from one field into the next is reported once per
+// field, each part with offsets into its own field: there is no single path
+// for it. The first part becomes the placeholder and the rest is removed, so
+// a client that joins the blocks reads one "[SSN]" where one value was.
+//
+// It drops the fields that are done and returns one piece per field that
+// released text or became done, in order.
+func (ch *textChannel) split(window string, base, cut int, apply []detect.Span, mask bool) ([]piece, []Redaction) {
+	var (
+		pieces  []piece
+		found   []Redaction
+		kept    []*heldField
+		settled = true // every earlier field is done
+		off     = base
+	)
+	for _, f := range ch.fields {
+		start := off
+		off += f.held
+		n := max(0, min(off, cut)-start)
+		text := window[start : start+n]
+
+		type edit struct {
+			start, end int
+			with       string
+		}
+		var edits []edit
+		for _, sp := range apply {
+			a, b := max(sp.Start, start), min(sp.End, start+n)
+			if a >= b {
+				continue
+			}
+			found = append(found, Redaction{
+				Path: f.path, Type: sp.Type,
+				Start: f.released + a - start, End: f.released + b - start,
+				Detector: sp.Detector, Confidence: sp.Confidence,
+			})
+			with := ""
+			if a == sp.Start {
+				with = redact.Mask(window[a:b], []detect.Span{{Start: 0, End: b - a, Type: sp.Type}})
+			}
+			edits = append(edits, edit{a - start, b - start, with})
+		}
+		if mask {
+			for i := len(edits) - 1; i >= 0; i-- { // spans are in order; edit back to front
+				e := edits[i]
+				text = text[:e.start] + e.with + text[e.end:]
+			}
+		}
+		f.released += n
+		f.held -= n
+
+		done := settled && f.ended && f.held == 0
+		if n > 0 || done {
+			pieces = append(pieces, piece{path: f.path, index: f.index, text: text, done: done})
+		}
+		if !done {
+			settled = false
+			kept = append(kept, f)
+		}
+	}
+	ch.fields = kept
+	return pieces, found
 }
 
 // syncPoint chooses where the next scan window starts: the latest position at
@@ -375,18 +522,27 @@ func encoded(h http.Header) bool {
 	return enc != "" && enc != "identity"
 }
 
+// anthropicGuardJSON scans each run of consecutive text blocks as one text,
+// as the stream guard does (see textChannel), so the two paths agree.
 func anthropicGuardJSON(g *responseGuard, doc map[string]any) (changed bool) {
 	blocks, _ := doc["content"].([]any)
+	texts := map[int]map[string]any{} // block index -> the text block
+	out := map[int]string{}
+	collect := func(ps []piece) {
+		for _, p := range ps {
+			out[p.index] += p.text
+		}
+	}
 	for i, b := range blocks {
 		bm, ok := b.(map[string]any)
 		if !ok || bm["type"] != "text" {
+			collect(g.flushPieces(anthropicTextRun)) // a run ends at any other block
 			continue
 		}
 		if text, ok := bm["text"].(string); ok {
-			if out := g.whole(anthropicTextPath(i), text); out != text {
-				bm["text"] = out
-				changed = true
-			}
+			texts[i] = bm
+			collect(g.add(anthropicTextRun, anthropicTextPath(i), i, text))
+			collect(g.end(anthropicTextRun, anthropicTextPath(i)))
 		}
 		cites, _ := bm["citations"].([]any)
 		for j, c := range cites {
@@ -394,8 +550,18 @@ func anthropicGuardJSON(g *responseGuard, doc map[string]any) (changed bool) {
 			changed = guardCitedText(g, i, j, cm) || changed
 		}
 	}
+	collect(g.flushPieces(anthropicTextRun))
+	for i, bm := range texts {
+		if text := bm["text"].(string); out[i] != text {
+			bm["text"] = out[i]
+			changed = true
+		}
+	}
 	return changed
 }
+
+// anthropicTextRun keys the one channel a run of Anthropic text blocks shares.
+const anthropicTextRun = "content[].text"
 
 // guardCitedText scans one Anthropic citation's cited_text. A citation quotes
 // its source verbatim — a fetched page, a search result, a document — so
@@ -470,6 +636,10 @@ type eventGuard interface {
 	// event inspects one decoded data payload, rewriting its text in place. It
 	// returns whole events to send first, and whether ev itself was modified.
 	event(ev map[string]any) (before [][]byte, changed bool)
+	// hold offers the guard the bytes of the event event just handled. It
+	// keeps them (and returns true) when they have to wait behind text it is
+	// still holding; they come out later, in order, ahead of what follows.
+	hold(ev []byte) bool
 	// finish returns the events that release whatever is still held.
 	finish() [][]byte
 	// refusal is the in-band error that ends a blocked stream.
@@ -604,14 +774,16 @@ func (sg *sseGuard) process(raw []byte) []byte {
 	for _, b := range before {
 		out = append(out, b...)
 	}
-	if !changed {
-		return append(out, raw...)
+	this := raw
+	if changed {
+		if data, err := encodeObject(ev); err == nil {
+			this = replaceEventData(raw, data)
+		}
 	}
-	data, err := encodeObject(ev)
-	if err != nil {
-		return append(out, raw...)
+	if sg.eg.hold(this) {
+		return out
 	}
-	return append(out, replaceEventData(raw, data)...)
+	return append(out, this...)
 }
 
 // eventEnd returns the index just past the first complete SSE event in buf —
@@ -732,53 +904,119 @@ func (s *Server) relayGuardedStream(w http.ResponseWriter, body io.Reader, d dia
 //
 // Citations are guarded: a citations_delta carries one whole citation whose
 // cited_text quotes the source (see guardCitedText).
+//
+// Consecutive text blocks share one channel (anthropicTextRun), because a
+// client shows them as one text and citations split a reply into blocks
+// mid-sentence. So a text block's stop does not release its tail: the tail
+// waits for the next block's text, and the stop — with every event after it —
+// waits behind the tail, so the caller still sees the vendor's events in the
+// vendor's order. A block of any other type, message_delta, message_stop or
+// an error ends the run and releases everything.
 type anthropicEventGuard struct {
 	g *responseGuard
 	// cites counts the citations seen per content block, so a streamed
 	// citation is reported under the same path the unstreamed reply uses.
 	cites map[int]int
+	// text marks the indexes of text blocks.
+	text map[int]bool
+	// held: events waiting behind a text block's held tail, keyed by that
+	// block's index. They go out as soon as the block is done.
+	held map[int][][]byte
+	// waitOn is the index of the block the current event must wait behind,
+	// or -1 when it can go out now. Set by event, read by hold.
+	waitOn int
 }
 
 func (a *anthropicEventGuard) event(ev map[string]any) (before [][]byte, changed bool) {
+	if a.text == nil {
+		a.text, a.held = map[int]bool{}, map[int][][]byte{}
+	}
 	index := jsonInt(ev["index"])
 	path := anthropicTextPath(index)
+	own := ""
 	switch ev["type"] {
 	case "content_block_start":
 		block, _ := ev["content_block"].(map[string]any)
 		if block["type"] != "text" {
+			before = a.finish() // a tool or thinking block ends the run of text
 			break
 		}
+		a.text[index] = true
 		cites, _ := block["citations"].([]any)
 		for _, c := range cites {
 			cm, _ := c.(map[string]any)
 			changed = a.citation(index, cm) || changed
 		}
 		if text, ok := block["text"].(string); ok && text != "" {
-			block["text"] = a.g.push(path, index, text)
+			before, own = a.emit(a.g.add(anthropicTextRun, path, index, text), path)
+			block["text"] = own
 			changed = true
 		}
-		return nil, changed
 	case "content_block_delta":
 		delta, _ := ev["delta"].(map[string]any)
 		if text, ok := delta["text"].(string); ok && delta["type"] == "text_delta" {
-			delta["text"] = a.g.push(path, index, text)
-			return nil, true
-		}
-		if delta["type"] == "citations_delta" {
+			a.text[index] = true
+			before, own = a.emit(a.g.add(anthropicTextRun, path, index, text), path)
+			delta["text"] = own
+			changed = true
+		} else if delta["type"] == "citations_delta" {
 			cm, _ := delta["citation"].(map[string]any)
-			return nil, a.citation(index, cm)
+			changed = a.citation(index, cm)
 		}
 	case "content_block_stop":
-		if rest := a.g.flush(path); rest != "" {
-			return [][]byte{anthropicTextDelta(index, rest)}, false
+		if a.text[index] {
+			before, _ = a.emit(a.g.end(anthropicTextRun, path), "")
 		}
-	case "message_stop", "error":
-		// Every block should already have stopped; if the vendor skipped one
-		// — or is ending the stream with an error of its own — the held text
-		// still goes out first. A caller's SDK stops reading at the error.
-		return a.finish(), false
+	case "message_delta", "message_stop", "error":
+		// The run of text is over. If the vendor skipped a block's stop — or
+		// is ending the stream with an error of its own — the held text still
+		// goes out first. A caller's SDK stops reading at the error.
+		before = a.finish()
 	}
-	return nil, false
+	a.waitOn = a.waitingOn()
+	return before, changed
+}
+
+// emit turns released pieces into events: a text delta for each field's
+// text, then, once the field is done, the events that waited behind it. The
+// text for ownPath, the field the current event carries, is returned instead,
+// to go out in that event.
+func (a *anthropicEventGuard) emit(ps []piece, ownPath string) (out [][]byte, own string) {
+	for _, p := range ps {
+		if p.path == ownPath && !p.done {
+			own += p.text
+		} else if p.text != "" {
+			out = append(out, anthropicTextDelta(p.index, p.text))
+		}
+		if p.done {
+			out = append(out, a.held[p.index]...)
+			delete(a.held, p.index)
+		}
+	}
+	return out, own
+}
+
+// waitingOn names the block an event arriving now has to wait behind: the
+// last text block that has ended with its tail still held, or -1.
+func (a *anthropicEventGuard) waitingOn() int {
+	ch, ok := a.g.channels[anthropicTextRun]
+	if !ok {
+		return -1
+	}
+	for i := len(ch.fields) - 1; i >= 0; i-- {
+		if ch.fields[i].ended {
+			return ch.fields[i].index
+		}
+	}
+	return -1
+}
+
+func (a *anthropicEventGuard) hold(ev []byte) bool {
+	if a.waitOn < 0 || a.held == nil {
+		return false
+	}
+	a.held[a.waitOn] = append(a.held[a.waitOn], append([]byte(nil), ev...))
+	return true
 }
 
 func (a *anthropicEventGuard) citation(block int, cm map[string]any) bool {
@@ -791,12 +1029,7 @@ func (a *anthropicEventGuard) citation(block int, cm map[string]any) bool {
 }
 
 func (a *anthropicEventGuard) finish() [][]byte {
-	var out [][]byte
-	for _, ch := range a.g.open() {
-		if rest := a.g.flush(ch.path); rest != "" {
-			out = append(out, anthropicTextDelta(ch.index, rest))
-		}
-	}
+	out, _ := a.emit(a.g.flushPieces(anthropicTextRun), "")
 	return out
 }
 
@@ -875,11 +1108,17 @@ func (o *openAIEventGuard) event(ev map[string]any) (before [][]byte, changed bo
 	return before, changed
 }
 
+// hold: OpenAI choices are independent channels and the guard never makes
+// an event wait behind another.
+func (o *openAIEventGuard) hold([]byte) bool { return false }
+
 func (o *openAIEventGuard) finish() [][]byte {
 	var out [][]byte
-	for _, ch := range o.g.open() {
-		if rest := o.g.flush(ch.path); rest != "" {
-			out = append(out, o.chunk(ch.index, rest))
+	for _, key := range o.g.open() {
+		for _, p := range o.g.flushPieces(key) {
+			if p.text != "" {
+				out = append(out, o.chunk(p.index, p.text))
+			}
 		}
 	}
 	return out

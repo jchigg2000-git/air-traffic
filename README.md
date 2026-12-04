@@ -437,9 +437,21 @@ delta sizes from 1 to 400 bytes, the stream the caller reassembles must equal th
 complete reply (`TestResponseGuardMasksValuesSplitAcrossStreamDeltas` and
 `TestResponseGuardWindowAgreesWithWholeText`, `internal/gateway/respguard_test.go`).
 
+Consecutive Anthropic text blocks share one window. A client shows them as one text, and
+citations split a reply into blocks mid-sentence, so `SSN 900-12-` can end one block and `3456`
+start the next. A block's stop therefore does not release its tail: the tail waits for the next
+block's text, and the stop, with every event after it, waits behind the tail, so the caller still
+gets the vendor's events in the vendor's order. The placeholder goes where the value began and the
+rest of the value is removed from the next block; the report carries one entry per block, each
+located in its own block. A block of another type (a tool call, thinking), `message_delta` or the
+end of the message closes the run. Same equality, wherever the block boundaries fall
+(`TestResponseGuardTextBlocksAgreeWithWholeText`). Unstreamed replies join their consecutive text
+blocks the same way.
+
 **What it does to the wire.** Events that carry no guarded text pass byte-for-byte. A text delta
 is re-encoded with only its text replaced, one out for one in, plus one closing delta per text
-block that releases the held tail. The reply follows the action the *request* resolved to, so
+block that releases the held tail (for Anthropic, sent just before that block's stop, which waits
+for it). The reply follows the action the *request* resolved to, so
 per-app baselines apply in both directions: `mask` rewrites, `detect` reports and touches nothing,
 and `block` ends a stream with the dialect's own in-band error (`event: error` / an `error` chunk
 then `[DONE]`) or answers an unstreamed reply with `422` — not a `5xx`, so SDKs do not auto-retry
@@ -471,9 +483,8 @@ never waved through silently.
   token. Anthropic citations are *scanned*: each `cited_text` (in a `citations_delta`, or a text
   block's `citations` array) quotes its source verbatim and arrives whole, so it is masked in place
   and reported under `content[N].citations[M].cited_text`. Server-tool result blocks
-  (`web_fetch_tool_result` and the like) are relayed as they come. Each text block is scanned on
-  its own, so a value that ends one block and continues in the next (citations split a reply into
-  many blocks) is not recognized and goes through.
+  (`web_fetch_tool_result` and the like) are relayed as they come. A value split *around* a block
+  of another type (text, tool call, text) is not joined, so it goes through.
 - **A blocked stream is cut, not recalled.** Text delivered before the detection stays delivered.
 - **Off by default, and it claims nothing in the catalog.** The heartbeat reports
   `response_guard` and `response_holdback_bytes`, and `/api/gateway/status` shows them, but no
