@@ -445,6 +445,39 @@ func TestResponseGuardMasksCitedText(t *testing.T) {
 	})
 }
 
+// KNOWN GAP, pinned so a fix has to update the docs (ROADMAP GATEWAY-8, README
+// "Text only"). Each text block is its own channel, and citations split a reply
+// into many blocks, so a value that ends one block and continues in the next
+// is in neither and goes out whole. When the window carries across blocks,
+// this test fails: invert it into the regression test.
+func TestResponseGuardValueSplitAcrossTextBlocksLeaks(t *testing.T) {
+	var b strings.Builder
+	ev := func(name string, payload any) {
+		data, _ := json.Marshal(payload)
+		fmt.Fprintf(&b, "event: %s\ndata: %s\n\n", name, data)
+	}
+	ev("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_1"}})
+	for i, text := range []string{"The number on file is SSN 900-12-", "3456, per the intake form."} {
+		ev("content_block_start", map[string]any{"type": "content_block_start", "index": i,
+			"content_block": map[string]any{"type": "text", "text": ""}})
+		ev("content_block_delta", map[string]any{"type": "content_block_delta", "index": i,
+			"delta": map[string]any{"type": "text_delta", "text": text}})
+		ev("content_block_stop", map[string]any{"type": "content_block_stop", "index": i})
+	}
+	ev("message_stop", map[string]any{"type": "message_stop"})
+
+	gw := guardedGateway(t, sseUpstream(t, b.String()).URL, "mask", discardLogger())
+	srv := httptest.NewServer(gw.Routes())
+	defer srv.Close()
+	resp := postMessages(t, srv.URL, cleanStreamRequest)
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	text, _ := anthropicStreamText(t, string(raw))
+	if !strings.Contains(text, "900-12-3456") || len(gw.audits.drain()[0].ResponseRedactions) != 0 {
+		t.Fatalf("a value split across text blocks no longer leaks (%q): the gap is closed, update ROADMAP GATEWAY-8 and README, and invert this test", text)
+	}
+}
+
 // The OpenAI dialect: text in choices[].delta.content, released by the finish
 // chunk, terminated by [DONE]; logprobs would restate the masked text.
 func TestResponseGuardOpenAIStream(t *testing.T) {

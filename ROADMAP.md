@@ -207,6 +207,11 @@ budget) · Appendix
   - **Tool-call arguments and reasoning deltas are unguarded** (`input_json_delta`,
     `tool_calls[].function.arguments`, `thinking` / `reasoning`). Guarding arguments means
     buffering the whole call and walking its string leaves, as the request side does.
+  - **A value split across two text blocks goes through.** Each block is scanned on its own, and
+    citations split a reply into many blocks, so `SSN 900-12-` ending one block and `3456`
+    starting the next is in neither (pinned by `TestResponseGuardValueSplitAcrossTextBlocksLeaks`).
+    Closing it means holding a block's stop event and the next block's events, and a span that
+    crosses two fields has no single path or placeholder; not small.
   - **Server-tool result blocks are unguarded.** Anthropic's docs describe a `web_fetch_tool_result`
     whose content carries the fetched page as a `document` block, relayed in one
     `content_block_start`; nothing scans it. Citations quoting such a page are scanned (their
