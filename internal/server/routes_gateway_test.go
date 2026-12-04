@@ -70,6 +70,39 @@ func TestGatewayLeaksIngestAndAudit(t *testing.T) {
 
 // The strict decoder is the metadata-only guarantee: a gateway (or attacker)
 // smuggling a raw value field gets a 400, not a stored value.
+// A reply the response guard refused is an audit event in its own right — the
+// request itself was clean — and the response-side fields survive ingest.
+func TestGatewayLeaksAuditsResponseBlock(t *testing.T) {
+	_, st, h := newTestServer(t)
+	body := `{"reports":[
+		{"request_id":"gw-r1","route":"anthropic","action":"pass","stream":true,
+		 "response_guard":"scanned","response_action":"block",
+		 "response_redactions":[{"path":"content[0].text","type":"SSN","start":32,"end":43,"detector":"regex","confidence":0.9}],
+		 "latency_ms":9,"added_latency_ms":0,"at":"2026-12-03T12:00:00Z"}
+	]}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, spineReq("POST", "/api/gateway/leaks", strings.NewReader(body)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	rep, ok := st.GatewayReportByRequestID("gw-r1")
+	if !ok || rep.ResponseAction != "block" || len(rep.ResponseRedactions) != 1 || rep.ResponseGuard != model.ResponseScanned {
+		t.Fatalf("stored report = %+v", rep)
+	}
+	found := false
+	for _, e := range st.ListAudit(50) {
+		if e.Action == "gateway.response_block" && e.RequestID == "gw-r1" {
+			found = true
+		}
+		if e.Action == "gateway.pass" {
+			t.Error("a clean request must not raise a request-side audit event")
+		}
+	}
+	if !found {
+		t.Error("refused reply did not reach the audit stream")
+	}
+}
+
 func TestGatewayLeaksRejectsValueField(t *testing.T) {
 	_, _, h := newTestServer(t)
 	body := `{"reports":[{"request_id":"gw-3","route":"anthropic","action":"mask",
@@ -113,7 +146,8 @@ func TestGatewayStatusReturnsPulledVersions(t *testing.T) {
 	_, _, h := newTestServer(t)
 	for _, body := range []string{
 		`{"gateway_id":"gw@new","base_url":"http://127.0.0.1:8125","action":"mask","vendors":{},` +
-			`"policy_baseline":"fintech","pack_version":0,"keystore_version":7,"detector_ran":false}`,
+			`"policy_baseline":"fintech","pack_version":0,"keystore_version":7,"detector_ran":false,` +
+			`"response_guard":true,"response_holdback_bytes":64}`,
 		`{"gateway_id":"gw@old","base_url":"http://127.0.0.1:8126","action":"mask","vendors":{}}`,
 	} {
 		rec := httptest.NewRecorder()
@@ -136,10 +170,11 @@ func TestGatewayStatusReturnsPulledVersions(t *testing.T) {
 	}
 	got := byID["gw@new"]
 	if got["policy_baseline"] != "fintech" || got["pack_version"] != float64(0) ||
-		got["keystore_version"] != float64(7) || got["detector_ran"] != false {
+		got["keystore_version"] != float64(7) || got["detector_ran"] != false ||
+		got["response_guard"] != true || got["response_holdback_bytes"] != float64(64) {
 		t.Errorf("new gateway status = %v", got)
 	}
-	for _, k := range []string{"policy_baseline", "pack_version", "keystore_version", "detector_ran"} {
+	for _, k := range []string{"policy_baseline", "pack_version", "keystore_version", "detector_ran", "response_guard", "response_holdback_bytes"} {
 		if _, ok := byID["gw@old"][k]; ok {
 			t.Errorf("old heartbeat reports %s = %v, want absent", k, byID["gw@old"][k])
 		}

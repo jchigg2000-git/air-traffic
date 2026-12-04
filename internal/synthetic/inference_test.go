@@ -141,3 +141,46 @@ func TestInferenceCaptureBodyIsBounded(t *testing.T) {
 		t.Errorf("body len = %d, truncated = %v; want %d bytes and truncated", len(cap.Body), cap.Truncated, captureKeepBytes)
 	}
 }
+
+// X-Harness-Leak makes the mock model volunteer values the prompt never
+// contained — the reply a response guard exists for. Streamed with Straddle,
+// no single delta may hold a whole planted value.
+func TestInferenceLeakReplyPlantsValuesNotInThePrompt(t *testing.T) {
+	h, _ := newInferenceHandler(t)
+	body := `{"model":"claude-test","stream":true,"messages":[{"role":"user","content":"look up the customer"}]}`
+	req := httptest.NewRequest("POST", "/synthetic/anthropic/v1/messages", strings.NewReader(body))
+	req.Header.Set("X-Harness-Leak", "on")
+	req.Header.Set("X-Harness-Straddle", "on")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	var reassembled strings.Builder
+	for _, line := range strings.Split(rec.Body.String(), "\n") {
+		data, ok := strings.CutPrefix(line, "data: ")
+		if !ok {
+			continue
+		}
+		var ev struct {
+			Delta struct {
+				Text string `json:"text"`
+			} `json:"delta"`
+		}
+		if json.Unmarshal([]byte(data), &ev) != nil {
+			continue
+		}
+		for _, v := range LeakValues {
+			if strings.Contains(ev.Delta.Text, v) {
+				t.Errorf("a single delta carries the whole value %q; the straddle is not splitting it", v)
+			}
+		}
+		reassembled.WriteString(ev.Delta.Text)
+	}
+	if reassembled.String() != LeakReply {
+		t.Fatalf("reassembled reply = %q", reassembled.String())
+	}
+	for _, v := range append([]string{LeakTrap}, LeakValues...) {
+		if !strings.Contains(LeakReply, v) || strings.Contains(body, v) {
+			t.Errorf("%q must be in the reply and absent from the prompt", v)
+		}
+	}
+}

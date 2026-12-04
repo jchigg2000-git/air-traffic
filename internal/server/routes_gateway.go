@@ -42,20 +42,33 @@ func (s *Server) handleGatewayLeaks(w http.ResponseWriter, r *http.Request) {
 	// mask/pass traffic stays in the report ring (the harness's join source)
 	// so a 2000-request run doesn't drown the audit stream.
 	for _, rep := range body.Reports {
-		if rep.Action != "block" && !rep.FailModeTripped {
-			continue
+		if rep.Action == "block" || rep.FailModeTripped {
+			s.store.AddAudit(model.AuditEvent{
+				Actor: "air-traffic:gateway", Action: "gateway." + rep.Action,
+				Resource: rep.Route, Plane: model.PlaneDataPolicy, Vendor: rep.Route,
+				ControlSurface: model.DispProxyEnforced,
+				After: map[string]any{
+					"redaction_count":   len(rep.Redactions),
+					"fail_mode_tripped": rep.FailModeTripped,
+					"stream":            rep.Stream,
+				},
+				RequestID: rep.RequestID,
+			})
 		}
-		s.store.AddAudit(model.AuditEvent{
-			Actor: "air-traffic:gateway", Action: "gateway." + rep.Action,
-			Resource: rep.Route, Plane: model.PlaneDataPolicy, Vendor: rep.Route,
-			ControlSurface: model.DispProxyEnforced,
-			After: map[string]any{
-				"redaction_count":   len(rep.Redactions),
-				"fail_mode_tripped": rep.FailModeTripped,
-				"stream":            rep.Stream,
-			},
-			RequestID: rep.RequestID,
-		})
+		// A refused reply is its own event: the request may have been clean
+		// (Action "pass") and still ended with the caller getting nothing.
+		if rep.ResponseAction == "block" {
+			s.store.AddAudit(model.AuditEvent{
+				Actor: "air-traffic:gateway", Action: "gateway.response_block",
+				Resource: rep.Route, Plane: model.PlaneDataPolicy, Vendor: rep.Route,
+				ControlSurface: model.DispProxyEnforced,
+				After: map[string]any{
+					"redaction_count": len(rep.ResponseRedactions),
+					"stream":          rep.Stream,
+				},
+				RequestID: rep.RequestID,
+			})
+		}
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": len(body.Reports)})
 }
@@ -153,12 +166,17 @@ func (s *Server) handleGatewayStatus(w http.ResponseWriter, r *http.Request) {
 		Vendors   map[string][]string `json:"vendors"`
 		// The pulled state behind Action, as the gateway reported it. Absent
 		// from an older gateway's heartbeat; see model.EnforcementReport.
-		PolicyBaseline  string    `json:"policy_baseline,omitempty"`
-		PackVersion     *int      `json:"pack_version,omitempty"`
-		KeystoreVersion *int      `json:"keystore_version,omitempty"`
-		DetectorRan     *bool     `json:"detector_ran,omitempty"`
-		LastSeen        time.Time `json:"last_seen"`
-		Fresh           bool      `json:"fresh"`
+		PolicyBaseline  string `json:"policy_baseline,omitempty"`
+		PackVersion     *int   `json:"pack_version,omitempty"`
+		KeystoreVersion *int   `json:"keystore_version,omitempty"`
+		DetectorRan     *bool  `json:"detector_ran,omitempty"`
+		// Whether this gateway scans replies, and the streaming window it
+		// holds to do it — as reported. Absent means replies are relayed
+		// untouched (or the gateway predates the guard).
+		ResponseGuard         bool      `json:"response_guard,omitempty"`
+		ResponseHoldbackBytes int       `json:"response_holdback_bytes,omitempty"`
+		LastSeen              time.Time `json:"last_seen"`
+		Fresh                 bool      `json:"fresh"`
 	}
 	cutoff := time.Now().UTC().Add(-model.GatewayStaleAfter)
 	out := []gatewayStatus{}
@@ -169,6 +187,7 @@ func (s *Server) handleGatewayStatus(w http.ResponseWriter, r *http.Request) {
 			Vendors:        rep.Vendors,
 			PolicyBaseline: rep.PolicyBaseline, PackVersion: rep.PackVersion,
 			KeystoreVersion: rep.KeystoreVersion, DetectorRan: rep.DetectorRan,
+			ResponseGuard: rep.ResponseGuard, ResponseHoldbackBytes: rep.ResponseHoldbackBytes,
 			LastSeen: rep.At, Fresh: rep.At.After(cutoff),
 		})
 	}

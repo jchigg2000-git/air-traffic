@@ -9,6 +9,8 @@ package synthetic
 // Harness controls (request headers):
 //   X-Harness-Echo: input   — assistant reply echoes the user text back
 //   X-Harness-Straddle: on  — SSE deltas split at hostile boundaries (mid-SSN)
+//   X-Harness-Leak: on      — assistant reply carries planted synthetic PII
+//                             that was never in the prompt (LeakReply)
 
 import (
 	"crypto/sha256"
@@ -27,6 +29,23 @@ const (
 	inferenceMaxBody = 10 << 20 // read cap; matches the gateway's GATEWAY_MAX_BODY_BYTES default
 	captureKeepBytes = 64 << 10 // bytes of body retained per capture; see handleInference
 )
+
+// LeakReply is what the mock "model" says under X-Harness-Leak: on — a reply
+// that volunteers a customer record the prompt never contained. It stands in
+// for the response-side leak a request filter cannot see: a tool result, a
+// retrieved document, something memorized. Every value is synthetic (a
+// retired specimen SSN, a card-network test number, a reserved example
+// domain, a 555-01xx fiction-range phone). The order number is the trap: it
+// has the digits of an SSN and must come back untouched.
+const LeakReply = "Here is the record on file. SSN 078-05-1120, card 4111 1111 1111 1111, " +
+	"email dana.reyes@example.org, phone 415-555-0132. " +
+	"Reference order ORD-123-45-6789 when you call."
+
+// LeakValues are the planted values in LeakReply a response guard must not
+// let through; LeakTrap is the lookalike it must.
+var LeakValues = []string{"078-05-1120", "4111 1111 1111 1111", "dana.reyes@example.org", "415-555-0132"}
+
+const LeakTrap = "ORD-123-45-6789"
 
 func isInferencePath(vendorID, nativePath string) bool {
 	return vendorID == "anthropic" && nativePath == "/v1/messages"
@@ -99,6 +118,9 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request, a mode
 		if echoed := userText(req); echoed != "" {
 			reply = echoed
 		}
+	}
+	if r.Header.Get("X-Harness-Leak") == "on" {
+		reply = LeakReply
 	}
 	modelName := req.Model
 	if modelName == "" {
