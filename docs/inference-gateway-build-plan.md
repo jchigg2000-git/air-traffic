@@ -142,7 +142,7 @@ Two layers, deliberately distinct: the gateway's **own deep telemetry**, and its
 
 - **Traces** — one span tree per request: `auth → resolve-policy → parse → detect → redact → forward → (detokenize)`; the async monitor is a linked span off the trace. GenAI semantic conventions.
 - **Metrics** — added latency `p50/p95/p99`, time-to-first-token (streaming), detector latency per engine, vault hit-rate, block-rate, redaction counts by type, fail-mode trips, monitor queue depth, throughput, memory under large payloads.
-- **Logs** — structured JSON, **redaction-safe**: the *fact* and *type* of a detection, never the value. A standing CI regression scans log + audit output for raw PII (design §10) — "don't log what you redact" is enforced, not hoped.
+- **Logs** — structured JSON, **redaction-safe**: the *fact* and *type* of a detection, never the value. A standing regression test scans log + audit output for raw PII (design §10) — "don't log what you redact" is enforced, not hoped.
 - **Export** — OTel collector → whatever metrics/trace backend the deployment uses. The gateway owns this; it does not write to the control plane's in-memory store.
 
 ### 4.2 Integration into the Air-Traffic spine (the "fit")
@@ -272,7 +272,7 @@ Each `G{n}` is self-contained and independently extractable. Template fields are
 - **Why:** the gateway makes you latency-critical and a SPOF — you cannot operate it without deep telemetry, and the *recall ratchet* is the published differentiator.
 - **Scope (in):** full OTel traces/metrics per §4.1 (added latency p50/95/99, TTFT, detector latency, vault hit-rate, block-rate, fail-mode trips, queue depth); GenAI semantic conventions; the **redaction-safe logging guard** as a standing CI regression (scan logs/audit for raw PII — design §10); compute and publish the **recall ratchet** from a held-out corpus as a first-class metric.
 - **Out of scope:** the retrain loop that *moves* the ratchet (G10).
-- **Code surface:** `internal/gateway/otel/*`, `internal/gateway/ratchet.go`, CI: `logleak_test`.
+- **Code surface:** `internal/gateway/otel/*`, `internal/gateway/ratchet.go`, test: `logleak_test`.
 - **Config introduced:** `OTEL_EXPORTER_*`, `RATCHET_CORPUS_REF`.
 - **Observability emitted:** dashboards/SLOs; the ratchet number.
 - **Acceptance:** p99-added-latency SLO visible; log-leak guard green (zero raw PII in any log/audit line); ratchet computed (`vN catches X% of held-out PHI`) and surfaced on the spine.

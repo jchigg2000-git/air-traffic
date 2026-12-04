@@ -101,8 +101,8 @@ chain should have caught.
 - `internal/gateway/credbroker/` — where a credential reference becomes an actual secret, and the
   one place a resolved value exists in memory.
 - `internal/redact/` and `internal/gateway/redact/` — the masking itself, and the guarantee that a
-  redacted value never appears in a log line or the audit stream. That guarantee has its own CI
-  job (`TestNoRedactedValueInLogsOrAudit`); treat a change that weakens it as a security change.
+  redacted value never appears in a log line or the audit stream. That guarantee has its own
+  test (`TestNoRedactedValueInLogsOrAudit`); treat a change that weakens it as a security change.
 - `internal/server/spine_auth.go` — the three gates: `requireAdminWrite` (operator key),
   `requireAdminIngest` (two legitimate writers, two credentials), and `requireSpineKey`. Note
   that with `AIRTRAFFIC_SPINE_KEY` unset, the spine routes fall back to **loopback callers only**

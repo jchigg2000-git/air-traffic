@@ -182,9 +182,9 @@ budget) · Appendix
     synchronous response-side enforcement, shipped 2026-12-03 as the opt-in response guard; what
     it leaves open is GATEWAY-8 below.
   - G6 remainder (managed DLP adapters: Comprehend Medical / Google DLP / Azure PII) — not started.
-  - G8 remainder (OTel trace-span depth) — not started; log-leak CI guard already shipped.
+  - G8 remainder (OTel trace-span depth) — not started; log-leak guard test already shipped.
   - **G9 (horizontal scale)** — **deferred by ruling.** A Redis-backed budget counter needs a
-    Redis client, and this repo is stdlib-only with CI that fails the build if a `go.sum` appears;
+    Redis client, and this repo is stdlib-only (no `go.sum`);
     the dependency question was answered *no third-party dependency* (`DECISIONS.md` 2026-08-15
     "Policy persists; the stdlib-only constraint holds"; §6 OWED-4), so G9 stays deferred rather
     than open. Background: `docs/plans/TODO-gateway-deferred.md` "G9". **Not a blocker on anything

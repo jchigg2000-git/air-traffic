@@ -45,22 +45,19 @@ npm run build       # tsc --noEmit && vite build
 npm test            # vitest run
 ```
 
-All of it should be clean. `.github/workflows/ci.yml` runs those same commands across four jobs —
-`go`, `log-leak-guard`, `web`, `docker` — plus three checks you cannot run as a one-liner: a guard
-that fails the build if a `go.sum` appears, the redaction log-leak test as its own signal, and both
-Docker image targets. Anything that fails locally fails there too. The Go tests need no network, no
-database and no Docker; the ones that exercise the gateway stand up their own listeners on
-ephemeral ports.
+All of it should be clean; nothing runs these for you, so run them before you push. The Go tests
+need no network, no database and no Docker; the ones that exercise the gateway stand up their own
+listeners on ephemeral ports.
 
 The Go floor is whatever `go.mod` says, currently **go 1.27** with the toolchain pinned to
 **go1.27.3** — the pin is deliberate and is there to pick up stdlib security fixes, so don't relax
-it to make a local build work. Node's floor is **22**, set by CI.
+it to make a local build work. Node's floor is **22**.
 
 Three optional extras are not part of the gate. `E2E_COMPOSE=1 ./scripts/e2e-gateway.sh` asserts a
 running compose stack end to end and needs Docker; `docker compose -f
 deploy/presidio/docker-compose.yml up -d` brings up the NER tier alone;
 `./scripts/demo-response-guard.sh` proves the response guard against freshly built binaries on
-free ports and needs neither. None runs in CI.
+free ports and needs neither.
 
 ## Getting it running
 
@@ -88,7 +85,7 @@ that returns `501 proxy_not_normalized` (`internal/synthetic/synthetic.go`). A c
 an adapter a real network path is a conversation before it is a pull request. The one component
 that touches real bytes is the gateway, and only when you point it at a real upstream.
 
-**Stdlib only, and it is enforced.** There is no `go.sum`, and CI fails the build if one appears.
+**Stdlib only, and it is enforced.** There is no `go.sum`, and none may appear.
 Adding a Go dependency is not a code-review decision — raise it first. The web side has
 dependencies; the Go side does not.
 
@@ -113,7 +110,7 @@ ceremonious than it first appears; don't simplify it by accepting an inline key.
 **Redaction is proven behaviorally, not asserted.** The harness sends seeded synthetic PII
 through the gateway and then checks what the *upstream capture actually received* — a test that
 only inspects the gateway's own report of itself proves nothing. The matching guarantee, that a
-redacted value never reaches a log line or the audit stream, has its own CI job
+redacted value never reaches a log line or the audit stream, has its own test
 (`TestNoRedactedValueInLogsOrAudit`). If you touch `internal/gateway/detect`,
 `internal/gateway/redact` or `internal/redact`, expect to touch that guard too.
 

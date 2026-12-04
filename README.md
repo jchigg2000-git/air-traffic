@@ -57,9 +57,7 @@ go run ./cmd/air-traffic-server
 go test ./...
 ```
 
-CI (`.github/workflows/ci.yml`, badge above) runs four jobs on every push and PR: Go gofmt, vet,
-build and `test -race` plus a stdlib-only guard (the build fails if a `go.sum` ever appears), the
-redaction log-leak guard on its own, web typecheck/build/vitest, and both Docker targets.
+No CI runs these; run the checks in `CONTRIBUTING.md` before you push.
 
 Env: `AIRTRAFFIC_ADDR` (default `127.0.0.1:8122`), `AIRTRAFFIC_EMIT` (`on`),
 `AIRTRAFFIC_EMIT_INTERVAL_SECONDS` (`5`), `AIRTRAFFIC_ALLOWED_HOSTS` (extra hostnames accepted in
