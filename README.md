@@ -461,8 +461,8 @@ never waved through silently.
   is masked before one byte of it is sent. A longer one (a custom pattern-pack rule, an email
   address with a 70-character local part) can have its head released before the match completes;
   the remainder is still masked and reported. And a run of more than eight holdbacks (512 bytes)
-  with no punctuation or whitespace at all — a block of base64 — leaves the window nowhere safe to
-  restart, so inside such a run the guard is best effort rather than exact.
+  that gives the window nowhere safe to restart — a block of base64, or recognized values packed
+  back to back with no separator between them — is guarded best effort rather than exactly.
 - **In-process detectors only**: the regex tier (the eight structured types above plus approved
   regex pack rules), its type guards, and the allow list. **No NER on replies** — a sidecar call
   per delta is not a latency a stream survives, and running it only on unstreamed replies would
