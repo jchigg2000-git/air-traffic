@@ -19,13 +19,13 @@ import (
 // A reply that volunteers values the prompt never held, plus the order-number
 // lookalike that must survive. Synthetic by construction.
 const (
-	leakText = "Here is the record on file. SSN 078-05-1120, card 4111 1111 1111 1111, " +
+	leakText = "Here is the record on file. SSN 900-12-3456, card 4111 1111 1111 1111, " +
 		"email dana.reyes@example.org, phone 415-555-0132. " +
 		"Reference order ORD-123-45-6789 when you call."
 	leakTrap = "ORD-123-45-6789"
 )
 
-var leakValues = []string{"078-05-1120", "4111 1111 1111 1111", "dana.reyes@example.org", "415-555-0132"}
+var leakValues = []string{"900-12-3456", "4111 1111 1111 1111", "dana.reyes@example.org", "415-555-0132"}
 
 // wholeTextMask is the reference answer: the same detectors run once over the
 // complete reply. The stream guard must reproduce it exactly, whatever the
@@ -212,9 +212,9 @@ func TestResponseGuardWindowAgreesWithWholeText(t *testing.T) {
 		// digits are scanned again: only the kept left context remembers it.
 		"overruled by what was released": filler + "Reference ORD-123-45-6789 for the refund. " + filler,
 		"value at the very end":          filler + "Reach her at dana.reyes@example.org",
-		"value at the very start":        "078-05-1120 is the number on file. " + filler,
-		"multibyte text around a value":  "Résumé reçu — «078-05-1120» — très bien, merci beaucoup à tous. " + filler,
-		"back to back values":            filler + "078-05-1120 415-555-0132 dana.reyes@example.org " + filler,
+		"value at the very start":        "900-12-3456 is the number on file. " + filler,
+		"multibyte text around a value":  "Résumé reçu — «900-12-3456» — très bien, merci beaucoup à tous. " + filler,
+		"back to back values":            filler + "900-12-3456 415-555-0132 dana.reyes@example.org " + filler,
 		// Card after card with one space between: a scan that starts a group
 		// into the run pairs the groups up differently, every pairing fails
 		// Luhn, and the next card's first digits would be released. The kept
@@ -222,7 +222,7 @@ func TestResponseGuardWindowAgreesWithWholeText(t *testing.T) {
 		"a run of adjacent values": strings.Repeat("4111 1111 1111 1111 5500 0000 0000 0004 ", 8) + filler,
 		// No whitespace anywhere: the context has to find its footing on
 		// punctuation.
-		"values packed in JSON": strings.Repeat(`{"ssn":"078-05-1120","card":"4111111111111111","ip":"10.20.30.40"},`, 6),
+		"values packed in JSON": strings.Repeat(`{"ssn":"900-12-3456","card":"4111111111111111","ip":"10.20.30.40"},`, 6),
 	}
 	for name, text := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -360,9 +360,9 @@ func TestResponseGuardUnstreamedReply(t *testing.T) {
 	})
 
 	t.Run("a reply it cannot read is refused, not waved through", func(t *testing.T) {
-		up := serve(t, "text/plain", "SSN 078-05-1120, not JSON at all")
+		up := serve(t, "text/plain", "SSN 900-12-3456, not JSON at all")
 		status, body, a := call(t, guardedGateway(t, up.URL, "mask", discardLogger()))
-		if status != http.StatusBadGateway || strings.Contains(body, "078-05-1120") {
+		if status != http.StatusBadGateway || strings.Contains(body, "900-12-3456") {
 			t.Errorf("status %d, body %s", status, body)
 		}
 		if a.ResponseGuard != model.ResponseUnguardable || a.Error != model.GatewayErrResponseUnguardable {

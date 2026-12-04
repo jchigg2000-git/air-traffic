@@ -33,17 +33,19 @@ const (
 // LeakReply is what the mock "model" says under X-Harness-Leak: on — a reply
 // that volunteers a customer record the prompt never contained. It stands in
 // for the response-side leak a request filter cannot see: a tool result, a
-// retrieved document, something memorized. Every value is synthetic (a
-// retired specimen SSN, a card-network test number, a reserved example
-// domain, a 555-01xx fiction-range phone). The order number is the trap: it
-// has the digits of an SSN and must come back untouched.
-const LeakReply = "Here is the record on file. SSN 078-05-1120, card 4111 1111 1111 1111, " +
+// retrieved document, something memorized. Every value is synthetic (an SSN
+// in area 900, which the SSA has never issued, a card-network test number, a
+// reserved example domain, a 555-01xx fiction-range phone). Not a "famous"
+// specimen SSN: the best known, 078-05-1120, was really issued to a person
+// before it was voided. The order number is the trap: it has the digits of an
+// SSN and must come back untouched.
+const LeakReply = "Here is the record on file. SSN 900-12-3456, card 4111 1111 1111 1111, " +
 	"email dana.reyes@example.org, phone 415-555-0132. " +
 	"Reference order ORD-123-45-6789 when you call."
 
 // LeakValues are the planted values in LeakReply a response guard must not
 // let through; LeakTrap is the lookalike it must.
-var LeakValues = []string{"078-05-1120", "4111 1111 1111 1111", "dana.reyes@example.org", "415-555-0132"}
+var LeakValues = []string{"900-12-3456", "4111 1111 1111 1111", "dana.reyes@example.org", "415-555-0132"}
 
 const LeakTrap = "ORD-123-45-6789"
 

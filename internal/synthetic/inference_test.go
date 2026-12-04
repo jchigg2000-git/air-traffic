@@ -1,6 +1,7 @@
 package synthetic
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,8 +11,28 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jchigg2000-git/air-traffic/internal/gateway/detect"
 	"github.com/jchigg2000-git/air-traffic/internal/store"
 )
+
+// The planted SSN must come from an area the SSA never issues (000, 666,
+// 900-999), so the demo can never print a number that was once a person's —
+// and the in-process detector the response guard runs must still fire on it.
+func TestLeakReplySSNIsNeverIssuedAndStillDetected(t *testing.T) {
+	ssn := LeakValues[0]
+	area := ssn[:3]
+	if !(area == "000" || area == "666" || area >= "900") {
+		t.Fatalf("planted SSN %q is in area %s, which the SSA issues", ssn, area)
+	}
+	at := strings.Index(LeakReply, ssn)
+	spans, _ := detect.NewRegex().Detect(context.Background(), LeakReply)
+	for _, s := range spans {
+		if s.Type == "SSN" && s.Start == at && s.End == at+len(ssn) {
+			return
+		}
+	}
+	t.Fatalf("regex detector found no SSN span over %q in LeakReply: %+v", ssn, spans)
+}
 
 func newInferenceHandler(t *testing.T) (*Handler, *store.Store) {
 	t.Helper()

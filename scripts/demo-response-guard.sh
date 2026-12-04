@@ -120,7 +120,7 @@ python3 -c 'import json,sys; print("    " + json.load(open(sys.argv[1]))["conten
 
 OFF_TEXT=$(text "$WORK/off.sse")
 MASK_TEXT=$(text "$WORK/mask.sse")
-VALUES=("078-05-1120" "4111 1111 1111 1111" "dana.reyes@example.org" "415-555-0132")
+VALUES=("900-12-3456" "4111 1111 1111 1111" "dana.reyes@example.org" "415-555-0132")
 
 echo
 echo "── checks ─────────────────────────────────────────────────────────────"
@@ -128,7 +128,7 @@ for v in "${VALUES[@]}"; do
   check "guard off: '$v' reached the caller (the leak is real)" '[[ "$OFF_TEXT" == *"$v"* ]]'
 done
 check "guard off: no single SSE event carried a whole value (it was split)" \
-  '! grep -qE "078-05-1120|4111 1111 1111 1111|dana.reyes@example.org|415-555-0132" "$WORK/off.sse"'
+  '! grep -qE "900-12-3456|4111 1111 1111 1111|dana.reyes@example.org|415-555-0132" "$WORK/off.sse"'
 for v in "${VALUES[@]}"; do
   check "guard on : '$v' never reached the caller" '[[ "$MASK_TEXT" != *"$v"* ]] && ! grep -qF "$v" "$WORK/mask.json"'
 done
@@ -138,7 +138,7 @@ check "guard on : the order-number lookalike ORD-123-45-6789 is untouched" '[[ "
 check "guard on : stream still ends message_delta → message_stop" \
   '[ "$(grep -c "^event: message_stop" "$WORK/mask.sse")" = 1 ] && [ "$(grep -c "^event: message_delta" "$WORK/mask.sse")" = 1 ]'
 check "block    : stream cut with an in-band error before the first value" \
-  'grep -q "^event: error" "$WORK/block.sse" && ! grep -q "078-0" "$WORK/block.sse"'
+  'grep -q "^event: error" "$WORK/block.sse" && ! grep -q "900-1" "$WORK/block.sse"'
 
 sleep 2.5 # one report push (GATEWAY_OBS_PUSH_INTERVAL=1s) and a heartbeat
 
@@ -159,9 +159,9 @@ PY
 check "feed: the masked stream reports 4 response redactions, by type and offset" \
   "python3 -c 'import json,sys; r=[x for x in json.load(open(sys.argv[1]))[\"requests\"] if x[\"request_id\"]==\"demo-mask\"][0]; sys.exit(0 if r[\"response_action\"]==\"mask\" and len(r[\"response_redactions\"])==4 else 1)' \"$WORK/feed.json\""
 check "feed: no planted value anywhere in the control plane's copy" \
-  '! grep -qE "078-05-1120|4111 1111 1111 1111|dana.reyes@example.org|415-555-0132" "$WORK/feed.json"'
+  '! grep -qE "900-12-3456|4111 1111 1111 1111|dana.reyes@example.org|415-555-0132" "$WORK/feed.json"'
 check "logs: no planted value in any gateway log line" \
-  '! grep -qE "078-05-1120|4111 1111 1111 1111|dana.reyes@example.org|415-555-0132" "$WORK"/gw-mask.log "$WORK"/gw-block.log'
+  '! grep -qE "900-12-3456|4111 1111 1111 1111|dana.reyes@example.org|415-555-0132" "$WORK"/gw-mask.log "$WORK"/gw-block.log'
 check "status: the guarded gateways announce the guard and its 64-byte holdback" \
   "[ \"\$(curl -sf http://$CP/api/gateway/status | grep -c '\"response_holdback_bytes\": 64')\" = 2 ]"
 check "audit: the refused reply raised gateway.response_block" \

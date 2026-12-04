@@ -7,7 +7,7 @@ package gateway
 // caller.
 //
 // The hard case is a stream. A reply arrives a few characters per SSE delta,
-// so a value is routinely split across events ("078-0", "5-112", "0") and no
+// so a value is routinely split across events ("900-1", "2-345", "6") and no
 // single delta contains anything a detector would recognize. The guard
 // therefore never scans a delta: it scans a sliding window of reassembled
 // text and releases only the part that can no longer change its mind.

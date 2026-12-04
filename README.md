@@ -401,8 +401,8 @@ answers with a synthetic customer record the prompt never contained, cut into 5-
 
 ```
 guard OFF  (the relay as it has always been: byte-faithful)
-  deltas as received : 'Here ' 'is th' 'e rec' 'ord o' 'n fil' 'e. SS' 'N 078' '-05-1' '120, ' …
-  what the caller saw: Here is the record on file. SSN 078-05-1120, card 4111 1111 1111 1111, email dana.reyes@example.org, phone 415-555-0132. Reference order ORD-123-45-6789 when you call.
+  deltas as received : 'Here ' 'is th' 'e rec' 'ord o' 'n fil' 'e. SS' 'N 900' '-12-3' '456, ' …
+  what the caller saw: Here is the record on file. SSN 900-12-3456, card 4111 1111 1111 1111, email dana.reyes@example.org, phone 415-555-0132. Reference order ORD-123-45-6789 when you call.
 
 guard ON, action mask
   deltas as received : 'H' 'ere i' 's the' ' reco' 'rd on' ' file' '. SSN' ' ' '[SSN], c' …
