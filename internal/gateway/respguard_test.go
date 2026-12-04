@@ -667,17 +667,36 @@ func sseEvents(raw string) []string {
 	return out
 }
 
-// withoutTextDeltas drops the text deltas from a stream's events, leaving
-// the events the guard must relay byte for byte and in order when it masks
-// no tool input.
-func withoutTextDeltas(raw string) []string {
+// withoutDeltas drops the text and tool-input deltas from a stream's events,
+// leaving the events the guard must relay byte for byte and in order. (The
+// guard rewrites text deltas, and sends a tool call's input as one delta.)
+func withoutDeltas(raw string) []string {
 	var out []string
 	for _, ev := range sseEvents(raw) {
-		if !strings.Contains(ev, `"type":"text_delta"`) {
+		if !strings.Contains(ev, `"type":"text_delta"`) && !strings.Contains(ev, `"type":"input_json_delta"`) {
 			out = append(out, ev)
 		}
 	}
 	return out
+}
+
+// sameEvents reports whether two streams carry the same events other than
+// deltas, in the same order, and the same joined tool inputs.
+func sameEvents(t *testing.T, got, want string) bool {
+	t.Helper()
+	if strings.Join(withoutDeltas(got), "") != strings.Join(withoutDeltas(want), "") {
+		return false
+	}
+	gi, wi := anthropicToolInputs(t, got), anthropicToolInputs(t, want)
+	if len(gi) != len(wi) {
+		return false
+	}
+	for i, in := range wi {
+		if gi[i] != in {
+			return false
+		}
+	}
+	return true
 }
 
 // anthropicToolInputs joins each block's input_json_delta fragments, as a
@@ -719,8 +738,8 @@ func TestResponseGuardValueSplitAroundToolBlock(t *testing.T) {
 	if strings.Contains(raw, "900-12-") || strings.Contains(raw, "3456") {
 		t.Errorf("part of the split SSN reached the caller: %s", raw)
 	}
-	if got, want := withoutTextDeltas(raw), withoutTextDeltas(stream); strings.Join(got, "") != strings.Join(want, "") {
-		t.Errorf("events other than text deltas changed or moved:\n got: %q\nwant: %q", got, want)
+	if !sameEvents(t, raw, stream) {
+		t.Errorf("events other than text deltas changed or moved:\n got: %q\nwant: %q", withoutDeltas(raw), withoutDeltas(stream))
 	}
 	if len(g.redactions) != 2 || g.redactions[0].Path != "content[0].text" || g.redactions[1].Path != "content[2].text" {
 		t.Errorf("redactions = %+v", g.redactions)
@@ -773,11 +792,11 @@ func TestResponseGuardToolInput(t *testing.T) {
 		t.Errorf("detect altered the stream or missed the value: %d redactions", len(g.redactions))
 	}
 
-	// Nothing to mask: the input deltas, and the pings between them, go out
-	// as the vendor sent them.
+	// Nothing to mask: the input goes out as the vendor wrote it, in one
+	// delta ahead of the pings that arrived between its fragments.
 	clean := anthropicBlocksSSE([]string{"Looking that up.", `tool:lookup:{"q":"weather in Topeka"}`}, 4)
 	raw, _ = guardAnthropicStream(actionMask, clean, 7)
-	if strings.Join(withoutTextDeltas(raw), "") != strings.Join(withoutTextDeltas(clean), "") {
+	if !sameEvents(t, raw, clean) || strings.Count(raw, "input_json_delta") != 1 {
 		t.Errorf("a clean tool call was rewritten:\n%s", raw)
 	}
 
@@ -802,7 +821,7 @@ func TestResponseGuardToolBlocksAgreeWithWholeText(t *testing.T) {
 			if got := joinBlocks(anthropicFraming(t, raw)); got != want {
 				t.Fatalf("chunk %d, tool at %d:\n got: %q\nwant: %q", chunk, p, got, want)
 			}
-			if strings.Join(withoutTextDeltas(raw), "") != strings.Join(withoutTextDeltas(stream), "") {
+			if !sameEvents(t, raw, stream) {
 				t.Fatalf("chunk %d, tool at %d: events other than text deltas changed or moved", chunk, p)
 			}
 			for _, v := range leakValues {
@@ -891,6 +910,73 @@ func TestResponseGuardHoldIsBounded(t *testing.T) {
 	raw, g := guardAnthropicStream(actionMask, stream, 512)
 	if got := joinBlocks(anthropicFraming(t, raw)); got != "The number on file is SSN 900-12-3456, per the intake form." || len(g.redactions) != 0 {
 		t.Errorf("past the cap the run should have ended: %q", got)
+	}
+	if !g.runCut {
+		t.Error("the run was cut while it held text, and the guard did not say so")
+	}
+}
+
+// The regression test for a cut run going unreported. A vendor that pads a
+// reply with more events than the guard holds gets a split value past it;
+// the report used to say "scanned". It now says unguardable, as an oversized
+// event's does, and the reply is still relayed under fail-closed: whether to
+// refuse it is the owner's call, not the guard's.
+func TestResponseGuardCutRunIsMarked(t *testing.T) {
+	defer func(was int) { maxHeldEventBytes = was }(maxHeldEventBytes)
+	maxHeldEventBytes = 4 << 10
+	blocks := []string{"The number on file is SSN 900-12-"}
+	for range 200 {
+		blocks = append(blocks, "tool:lookup")
+	}
+	blocks = append(blocks, "3456, per the intake form.")
+	t.Setenv("GATEWAY_FAIL_MODE", "closed")
+	gw := guardedGateway(t, sseUpstream(t, anthropicBlocksSSE(blocks, 5)).URL, "mask", discardLogger())
+	srv := httptest.NewServer(gw.Routes())
+	defer srv.Close()
+	resp := postMessages(t, srv.URL, cleanStreamRequest)
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	anthropicFraming(t, string(raw)) // relayed whole, not refused
+	a := gw.audits.drain()[0]
+	if a.ResponseGuard != model.ResponseUnguardable || a.Error != "" {
+		t.Errorf("response_guard %q, error %q: want unguardable and no error", a.ResponseGuard, a.Error)
+	}
+
+	// Under the cap nothing is cut, and the report says scanned.
+	maxHeldEventBytes = 4 << 20
+	gw = guardedGateway(t, sseUpstream(t, anthropicBlocksSSE(blocks, 5)).URL, "mask", discardLogger())
+	srv2 := httptest.NewServer(gw.Routes())
+	defer srv2.Close()
+	resp = postMessages(t, srv2.URL, cleanStreamRequest)
+	raw, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.Contains(string(raw), "900-12-") || gw.audits.drain()[0].ResponseGuard != model.ResponseScanned {
+		t.Errorf("under the cap: %.300s", raw)
+	}
+}
+
+// The cap on a tool call's input counts the input. It used to count every
+// held delta's SSE framing too, so a 1 MB input sent four bytes at a time
+// (about 130 bytes of framing per four of input) was given up on long before
+// 4 MB, and under fail-closed the reply was refused.
+func TestResponseGuardToolInputCapCountsInput(t *testing.T) {
+	input := `{"path":"notes.txt","content":"` + strings.Repeat("lorem ipsum ", 1<<20/12) + `SSN 900-12-3456"}`
+	// No ping after every fragment here: queued pings are held events, and
+	// the cap rightly counts those.
+	stream := strings.ReplaceAll(anthropicBlocksSSE([]string{"Writing the file.", "tool:write:" + input}, 4),
+		"event: ping\ndata: {\"type\":\"ping\"}\n\n", "")
+	g := &responseGuard{
+		chain:  &detect.Chain{Detectors: []detect.Detector{detect.NewRegex()}},
+		action: actionMask, holdback: 64, channels: map[string]*textChannel{},
+	}
+	sg := &sseGuard{g: g, eg: &anthropicEventGuard{g: g}, failClosed: true}
+	out := string(sg.feed([]byte(stream))) + string(sg.end())
+	if sg.unguardable || sg.stopped {
+		t.Fatalf("a 1 MB tool input was given up on (unguardable=%v, stopped=%v)", sg.unguardable, sg.stopped)
+	}
+	if strings.Contains(out, "900-12-3456") || !strings.Contains(anthropicToolInputs(t, out)[1], "SSN [SSN]") {
+		t.Errorf("the input was not scanned")
 	}
 }
 

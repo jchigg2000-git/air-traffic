@@ -207,6 +207,13 @@ budget) · Appendix
     holding a choice's chunks while a call's arguments arrive, and those chunks can carry content
     too. Leaves are scanned apart, so a value split across two leaves, or between text and a tool's
     input, is not joined.
+  - **Open question for the owner: should fail-closed refuse a reply whose run of text was cut?**
+    `CLAUDE-ORIGIN`. A stream that holds more than 4 MB of events and tool input behind a text tail
+    has its run of text ended there, and a value split at that point is scanned in two halves and
+    can pass. Since 2026-12-04 such a reply is reported `response_guard: unguardable` (as an
+    oversized event's is), but it is relayed under both fail modes, because the agent that added the
+    mark did not have the call to make: refusing would turn a long tool-heavy reply into a refusal,
+    relaying leaves the split-value gap. `TestResponseGuardCutRunIsMarked` pins today's behaviour.
   - **Server-tool result blocks are unguarded.** Anthropic's docs describe a `web_fetch_tool_result`
     whose content carries the fetched page as a `document` block, relayed in one
     `content_block_start`; nothing scans it. Citations quoting such a page are scanned (their

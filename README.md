@@ -446,20 +446,24 @@ included), waits behind the tail, so the caller still gets the vendor's events i
 order. The placeholder goes where the value began and the rest of the value is removed from the
 next text block; the report carries one entry per block, each located in its own block.
 `message_delta` or the end of the message closes the run, and so does holding more than 4 MB of
-events behind a tail (a vendor that never sends the next block's text). Same equality, wherever
+events and tool input behind a tail (a vendor that never sends the next block's text). A run cut
+that way while it still held text is scanned in two halves, so a value split at the cut can pass;
+the report then says `unguardable`, like an oversized event's, but the reply is relayed under
+either fail mode (whether `closed` should refuse it is open — ROADMAP GATEWAY-8). Same equality, wherever
 the block boundaries and tool calls fall (`TestResponseGuardTextBlocksAgreeWithWholeText`,
 `TestResponseGuardToolBlocksAgreeWithWholeText`). Unstreamed replies join their text blocks the
 same way.
 
 A tool call's input is scanned too. Its `input_json_delta` events are partial JSON, so they are
 held until the block stops, and the joined input is then walked leaf by leaf, every string value
-scanned whole, as the request side walks `tool_use.input`. Nothing found: the vendor's deltas go out
-as they came. A value masked: one delta carrying the whole masked input (re-encoded, keys sorted)
-goes out in the first delta's place, and the report names the leaf
-(`content[1].input.customer.ssn`). Input that does not parse is scanned as one text. A call whose
+scanned whole, as the request side walks `tool_use.input`. The input then goes out as one delta in
+the first delta's place: as the vendor wrote it if nothing was found, masked (re-encoded, keys
+sorted) if something was, and the report names the leaf (`content[1].input.customer.ssn`). Only
+the input is kept while it arrives, not each delta's framing, so the 4 MB cap is 4 MB of input
+however finely the vendor cuts it. Input that does not parse is scanned as one text. A call whose
 input alone is more than 4 MB goes out unscanned, and the reply is marked unguardable like an
-oversized event. The cost: a tool call reaches the caller when its block stops, and, after text,
-not before the next text block's first holdback.
+oversized event. The cost: a tool call reaches the caller when its block stops, in one delta, and,
+after text, not before the next text block's first holdback. Under `detect` nothing is held.
 
 **What it does to the wire.** Events that carry no guarded text pass byte-for-byte. A text delta
 is re-encoded with only its text replaced, one out for one in, plus one closing delta per text

@@ -284,8 +284,10 @@ export interface GatewayRequest {
   latency_ms: number
   added_latency_ms: number
   /** Response side — present only from a gateway running the response guard.
-   *  `scanned`: the reply went through the detector. `unguardable`: it could
-   *  not be parsed, so it was refused (fail-closed) or relayed flagged. */
+   *  `scanned`: the reply went through the detector. `unguardable`: some or
+   *  all of it could not be scanned (or, for a stream cut at the guard's hold
+   *  limit, not as one text), so it was refused (fail-closed, `error` set) or
+   *  relayed flagged. */
   response_guard?: 'scanned' | 'unguardable' | string
   /** What the guard did about a detection in the reply; absent when it found none. */
   response_action?: string

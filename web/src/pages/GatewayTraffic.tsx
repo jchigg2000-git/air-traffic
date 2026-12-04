@@ -58,7 +58,7 @@ function responseTitle(r: GatewayRequest): string {
   if (r.response_guard === 'unguardable')
     return r.error
       ? 'The response guard could not read the vendor reply, so the gateway refused it (fail-closed).'
-      : 'The response guard could not read the vendor reply; it was relayed unscanned (fail-open).'
+      : 'The response guard could not scan all of the vendor reply as one text (unreadable, too large to hold, or cut at its hold limit); it was relayed flagged.'
   if (!r.response_action) return 'Reply scanned by the response guard — nothing found.'
   const what = responseSummary(r)
   if (r.response_action === 'block')

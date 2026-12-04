@@ -90,6 +90,12 @@ type responseGuard struct {
 	// The stream treats it as unguardable: refused under fail-closed,
 	// relayed and flagged under fail-open.
 	unscanned bool
+	// runCut is set when a streamed reply's run of text was ended by the
+	// hold cap while it still held text: a value split across that point was
+	// scanned as two halves, either of which may pass. The reply is flagged
+	// unguardable and relayed under either fail mode — whether fail-closed
+	// should refuse it is an open question (ROADMAP GATEWAY-8).
+	runCut bool
 }
 
 // textChannel is one reassembled run of reply text: a single field, or, for
@@ -988,11 +994,15 @@ func (s *Server) relayGuardedStream(w http.ResponseWriter, body io.Reader, d dia
 	usage.flush()
 	tokensIn, tokensOut = usage.totals()
 
-	if sg.unguardable {
+	switch {
+	case sg.unguardable:
 		audit.ResponseGuard = model.ResponseUnguardable
 		if sg.failClosed {
 			audit.Error = model.GatewayErrResponseUnguardable
 		}
+	case g.runCut:
+		// Scanned, but not as one text: flagged, never refused (see runCut).
+		audit.ResponseGuard = model.ResponseUnguardable
 	}
 	g.fill(audit)
 	return tokensIn, tokensOut, err
@@ -1019,15 +1029,18 @@ func (s *Server) relayGuardedStream(w http.ResponseWriter, body io.Reader, d dia
 // masking a bare number inside a fragment would corrupt the call the caller
 // is about to parse. So its input_json_delta events are held until the block
 // stops; the joined input is then walked leaf by leaf as an unstreamed
-// reply's is. Nothing found: the vendor's deltas go out as they came. A value
-// masked: one input_json_delta carrying the whole masked input goes out in
-// the first delta's place, and the rest are dropped.
+// reply's is, and goes out as one input_json_delta in the first delta's place
+// — masked if a value was found, as the vendor wrote it if not. Only the
+// input is kept while it arrives, never the deltas' own framing, so what the
+// cap counts is the input itself, however finely the vendor cut it.
 //
 // Whatever waits does so in one queue, in the vendor's order, so the caller
 // still sees the vendor's events in the vendor's order. The queue and the
 // tool inputs together are capped at maxHeldEventBytes: past it the run of
 // text ends there, and a tool call whose input alone is past it goes out
-// unscanned and makes the stream unguardable (sg.g.unscanned).
+// unscanned and makes the stream unguardable (sg.g.unscanned). A run ended
+// while it still held text marks the reply too (sg.g.runCut): a value split
+// across that point was scanned in two halves.
 type anthropicEventGuard struct {
 	g *responseGuard
 	// cites counts the citations seen per content block, so a streamed
@@ -1054,8 +1067,8 @@ type anthropicEventGuard struct {
 	heldBytes int
 }
 
-// waiting is one queue entry: an event (gated by a tool call while it is
-// that call's input), or the place an ended text field's tail goes.
+// waiting is one queue entry: an event, the place a tool call's input goes,
+// or the place an ended text field's tail goes.
 type waiting struct {
 	ev   []byte
 	tool *toolCall
@@ -1070,11 +1083,11 @@ type toolCall struct {
 	index int
 	input strings.Builder
 	// ready: the block has stopped and its input was scanned (or given up
-	// on). masked, when set, replaces the input deltas: it goes out in the
-	// first one's place and the rest are dropped.
+	// on); out is then the one delta that carries it. queued: the call has
+	// its place in the queue (its first delta's).
 	ready  bool
-	masked []byte
-	first  *waiting
+	out    []byte
+	queued bool
 }
 
 func (a *anthropicEventGuard) event(ev map[string]any) (before [][]byte, changed bool) {
@@ -1155,16 +1168,24 @@ func (a *anthropicEventGuard) event(ev map[string]any) (before [][]byte, changed
 // overflow is the cap. A vendor that keeps sending events and never the next
 // text block's text cannot make the guard hold without limit: the run of text
 // ends here, and what it held goes out before this event. A value split
-// across this point is then scanned in two halves. If a tool call's input is
-// still what holds the queue past the cap, that call goes out unscanned.
+// across this point is then scanned in two halves, so if the run still held
+// text the reply is marked (runCut). If a tool call's input is still what
+// holds the queue past the cap, that call goes out unscanned.
 func (a *anthropicEventGuard) overflow() [][]byte {
+	if ch, ok := a.g.channels[anthropicTextRun]; ok && ch.pending != "" {
+		a.g.runCut = true
+	}
 	a.place(a.g.flushPieces(anthropicTextRun), "")
 	out := a.drain()
 	if a.heldBytes > maxHeldEventBytes {
 		for index, t := range a.tools {
-			a.heldBytes -= t.input.Len()
+			raw := t.input.String()
+			a.heldBytes -= len(raw)
 			t.input.Reset()
 			t.ready = true
+			if t.queued {
+				t.out = anthropicInputDelta(index, raw)
+			}
 			a.unscanned[index] = true
 			delete(a.tools, index)
 			a.g.unscanned = true
@@ -1182,9 +1203,13 @@ func (a *anthropicEventGuard) closeTool(t *toolCall) {
 	t.input.Reset()
 	t.ready = true
 	out, changed := guardToolInputJSON(a.g, t.index, raw)
-	if changed && a.g.action == actionMask {
-		t.masked = anthropicInputDelta(t.index, out)
+	if !t.queued {
+		return // detect: the vendor's deltas went out as they came
 	}
+	if !changed || a.g.action != actionMask {
+		out = raw
+	}
+	t.out = anthropicInputDelta(t.index, out)
 }
 
 func (a *anthropicEventGuard) closeTools() {
@@ -1246,12 +1271,8 @@ func (a *anthropicEventGuard) drain() [][]byte {
 			if !w.tool.ready {
 				return out
 			}
-			switch {
-			case w.tool.masked == nil:
-				out = append(out, w.ev)
-			case w.tool.first == w:
-				out = append(out, w.tool.masked)
-			}
+			out = append(out, w.tool.out)
+			w.tool.out = nil
 		default:
 			out = append(out, w.ev)
 		}
@@ -1265,13 +1286,13 @@ func (a *anthropicEventGuard) drain() [][]byte {
 func (a *anthropicEventGuard) hold(ev []byte) bool {
 	if t := a.take; t != nil {
 		// Tool input waits for its block's stop even when nothing else is
-		// waiting.
+		// waiting. The event itself is not kept: its input already is, and
+		// the call goes out as one delta in the first one's place.
 		a.take = nil
-		w := &waiting{ev: append([]byte(nil), ev...), tool: t}
-		if t.first == nil {
-			t.first = w
+		if !t.queued {
+			t.queued = true
+			a.push(&waiting{tool: t})
 		}
-		a.push(w)
 		return true
 	}
 	if len(a.queue) == 0 {

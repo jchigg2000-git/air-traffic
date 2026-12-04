@@ -74,8 +74,12 @@ type GatewayRequestReport struct {
 	//
 	// ResponseGuard says what the guard did with the reply: ResponseScanned
 	// (every text field went through the detector) or ResponseUnguardable (the
-	// body could not be parsed, so nothing was scanned — refused under
-	// fail-closed, relayed and flagged under fail-open). Empty means the guard
+	// body could not be parsed, an event or a tool call's input was too large
+	// to hold, so part or all of it was not scanned — refused under
+	// fail-closed, relayed and flagged under fail-open; or a streamed reply
+	// held so much behind its text that its run of text was cut and scanned in
+	// two halves — relayed and flagged under either mode, whether fail-closed
+	// should refuse it being an open question). Empty means the guard
 	// did not run on this response: it is off, the request never reached the
 	// vendor, or the vendor answered with a non-2xx error envelope.
 	ResponseGuard string `json:"response_guard,omitempty"`
