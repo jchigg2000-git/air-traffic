@@ -481,8 +481,13 @@ out as they come; only a tool input over 4 MB still makes the reply unguardable.
 OpenAI tool-call arguments (`tool_calls[].function.arguments`) are scanned the same way, with the
 same walk and the same 4 MB cap, under `choices[N].message.tool_calls[M].function.arguments.<leaf>`.
 A streamed call ends at its choice's `finish_reason`, so the chunk that starts it (id and name)
-waits there, each later `delta.tool_calls[].function.arguments` fragment is taken out of its chunk
-(a chunk left empty is dropped), and the joined arguments go out whole in the first chunk. Every
+waits there, each later `delta.tool_calls[].function.arguments` fragment is taken out of its chunk,
+and the joined arguments go out whole in the first chunk. A chunk left with only framing is dropped,
+as Anthropic's input deltas are, so the cap counts the arguments and not the chunks: framing is
+null or empty values, a repeated `role`, and Azure's `content_filter_results` /
+`content_filter_offsets` (dropped with the chunk). A chunk with anything else in it waits whole and
+counts. Arguments sent as a JSON object instead of a string (some vendors and proxies) are walked
+the same way where they arrive and stay an object. Every
 chunk after it waits behind it, in the vendor's order; text the choice was still holding when the
 call started goes out ahead of it, and text after the call is still scanned joined to the text
 before it. Arguments past the cap go out unscanned and mark the reply unguardable, as Anthropic

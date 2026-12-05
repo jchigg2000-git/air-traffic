@@ -369,3 +369,203 @@ func TestResponseGuardOpenAITextAroundToolCall(t *testing.T) {
 		t.Errorf("one-chunk call: args %q, kinds %v", args[0], kinds)
 	}
 }
+
+// streamArgValues lists, per call index, every function.arguments value a
+// stream carried, in order, as raw JSON (a string stays quoted, an object
+// stays an object).
+func streamArgValues(t *testing.T, raw string) map[int][]string {
+	t.Helper()
+	out := map[int][]string{}
+	for _, ev := range sseEvents(raw) {
+		data, _ := strings.CutPrefix(strings.TrimSpace(ev), "data: ")
+		if data == "[DONE]" {
+			continue
+		}
+		var c struct {
+			Choices []struct {
+				Delta struct {
+					ToolCalls []struct {
+						Index    int `json:"index"`
+						Function struct {
+							Arguments json.RawMessage `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(data), &c); err != nil {
+			t.Fatalf("malformed chunk %q: %v", data, err)
+		}
+		for _, ch := range c.Choices {
+			for _, tc := range ch.Delta.ToolCalls {
+				if len(tc.Function.Arguments) > 0 && string(tc.Function.Arguments) != "null" {
+					out[tc.Index] = append(out[tc.Index], string(tc.Function.Arguments))
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Arguments sent as a JSON object instead of a string (non-conforming vendors
+// and proxies): scanned leaf by leaf like the string form, reported under the
+// same paths, and relayed as an object — unstreamed and streamed. Before, the
+// streamed object reached the caller as an empty string, and the unstreamed
+// one went out unscanned.
+func TestResponseGuardOpenAIToolArgumentsAsObject(t *testing.T) {
+	wantStr, wantFound := maskedArgs(t, openAIToolArgs)
+	var wantObj map[string]any
+	if err := json.Unmarshal([]byte(wantStr), &wantObj); err != nil {
+		t.Fatal(err)
+	}
+	sameObject := func(where, got string) {
+		t.Helper()
+		var m map[string]any
+		if err := json.Unmarshal([]byte(got), &m); err != nil {
+			t.Fatalf("%s: arguments are not an object: %s", where, got)
+		}
+		a, _ := json.Marshal(m)
+		b, _ := json.Marshal(wantObj)
+		if string(a) != string(b) {
+			t.Fatalf("%s: arguments = %s, want %s", where, a, b)
+		}
+	}
+	paths := func(rs []Redaction) string {
+		var p []string
+		for _, r := range rs {
+			p = append(p, r.Path)
+		}
+		sort.Strings(p)
+		return strings.Join(p, " ")
+	}
+	var want []string
+	for _, r := range wantFound {
+		want = append(want, r.Path)
+	}
+	sort.Strings(want)
+
+	// Streamed: the object in the call's first chunk, or in a later one.
+	head := `data: {"id":"c","choices":[{"index":0,"delta":`
+	first := head + `{"role":"assistant","tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"lookup","arguments":` + openAIToolArgs + `}}]},"finish_reason":null}]}` + "\n\n" +
+		head + `{},"finish_reason":"tool_calls"}]}` + "\n\n" + "data: [DONE]\n\n"
+	later := head + `{"role":"assistant","tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"lookup"}}]},"finish_reason":null}]}` + "\n\n" +
+		head + `{"tool_calls":[{"index":0,"function":{"arguments":` + openAIToolArgs + `}}]},"finish_reason":null}]}` + "\n\n" +
+		head + `{},"finish_reason":"tool_calls"}]}` + "\n\n" + "data: [DONE]\n\n"
+	for name, stream := range map[string]string{"first chunk": first, "later chunk": later} {
+		for _, feed := range []int{1, 23, 4096} {
+			raw, sg := guardOpenAIStream(actionMask, stream, feed, true)
+			if strings.Contains(raw, "900-12-3456") || strings.Contains(raw, "415-555-0132") || sg.unguardable {
+				t.Fatalf("%s, feed %d: a value reached the caller (unguardable=%v): %s", name, feed, sg.unguardable, raw)
+			}
+			vals := streamArgValues(t, raw)
+			if len(vals[0]) != 1 {
+				t.Fatalf("%s, feed %d: arguments values = %q", name, feed, vals[0])
+			}
+			sameObject(name, vals[0][0])
+			if got := paths(sg.g.redactions); got != strings.Join(want, " ") {
+				t.Errorf("%s, feed %d: redaction paths = %s", name, feed, got)
+			}
+		}
+	}
+
+	// Unstreamed.
+	g := newTestResponseGuard(actionMask)
+	doc, _ := decodeObject([]byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":null,` +
+		`"tool_calls":[{"id":"call_0","type":"function","function":{"name":"lookup","arguments":` +
+		openAIToolArgs + `}}]},"finish_reason":"tool_calls"}]}`))
+	if !openAIGuardJSON(g, doc) {
+		t.Fatal("unstreamed: an object's values were not masked")
+	}
+	body, _ := encodeObject(doc)
+	var reply struct {
+		Choices []struct {
+			Message struct {
+				ToolCalls []struct {
+					Function struct {
+						Arguments json.RawMessage `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(body, &reply); err != nil {
+		t.Fatal(err)
+	}
+	sameObject("unstreamed", string(reply.Choices[0].Message.ToolCalls[0].Function.Arguments))
+	if got := paths(g.redactions); got != strings.Join(want, " ") {
+		t.Errorf("unstreamed redaction paths = %s", got)
+	}
+
+	// An object first, then string fragments: neither is lost, both scanned.
+	mixed := head + `{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"lookup","arguments":{"a":"900-12-3456"}}}]},"finish_reason":null}]}` + "\n\n" +
+		head + `{"tool_calls":[{"index":0,"function":{"arguments":"{\"b\":\"900-12-"}}]},"finish_reason":null}]}` + "\n\n" +
+		head + `{"tool_calls":[{"index":0,"function":{"arguments":"3456\"}"}}]},"finish_reason":null}]}` + "\n\n" +
+		head + `{},"finish_reason":"tool_calls"}]}` + "\n\n" + "data: [DONE]\n\n"
+	raw, _ := guardOpenAIStream(actionMask, mixed, 4096, true)
+	if got := streamArgValues(t, raw)[0]; strings.Join(got, " ") != `{"a":"[SSN]"} "{\"b\":\"[SSN]\"}"` {
+		t.Errorf("object then strings: arguments values = %q", got)
+	}
+}
+
+// A vendor that pads every chunk (Azure's content_filter_results, an empty
+// content, a repeated role) and cuts a 1 MB arguments string into 1-byte
+// fragments: the padding is framing, not held, so the call is scanned under
+// the 4 MB cap — not refused under fail-closed — and what the guard really
+// holds never passes the cap. Before, each padded chunk was held whole and
+// counted, and the call was given up on at the cap.
+func TestResponseGuardOpenAIToolArgumentsPaddedChunksUnderTheCap(t *testing.T) {
+	input := `{"blob":"` + strings.Repeat("lorem ipsum ", (1<<20)/12) + `SSN 900-12-3456"}`
+	want, _ := maskedArgs(t, input)
+	g := newTestResponseGuard(actionMask)
+	o := &openAIEventGuard{g: g}
+	sg := &sseGuard{g: g, eg: o, failClosed: true}
+	filter := `"content_filter_results":{"hate":{"filtered":false,"severity":"safe"},"self_harm":{"filtered":false,"severity":"safe"},` +
+		`"sexual":{"filtered":false,"severity":"safe"},"violence":{"filtered":false,"severity":"safe"}}`
+	chunk := func(delta, finish string) []byte {
+		return []byte(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1789000000,"model":"test-model",` +
+			`"choices":[{"index":0,"delta":` + delta + `,"logprobs":null,"finish_reason":` + finish + `,` + filter + `}]}` + "\n\n")
+	}
+	held := func() (n int) {
+		for _, w := range o.queue {
+			n += len(w.ev) + len(w.text)
+		}
+		for _, c := range o.calls {
+			n += c.input.Len()
+		}
+		return n + len(sg.buf)
+	}
+	var out []byte
+	peak := 0
+	feed := func(b []byte) {
+		out = append(out, sg.feed(b)...)
+		peak = max(peak, held())
+	}
+	feed(chunk(`{"role":"assistant","content":""}`, "null"))
+	for i := 0; i < len(input); i++ {
+		tc := `{"index":0,"function":{"arguments":` + mustJSON(input[i:i+1]) + `}}`
+		if i == 0 {
+			tc = `{"index":0,"id":"call_0","type":"function","function":{"name":"write","arguments":` + mustJSON(input[:1]) + `}}`
+		}
+		feed(chunk(`{"role":"assistant","content":"","tool_calls":[`+tc+`]}`, "null"))
+		if sg.stopped {
+			break
+		}
+	}
+	feed(chunk(`{"content":""}`, `"tool_calls"`))
+	feed([]byte("data: [DONE]\n\n"))
+	out = append(out, sg.end()...)
+
+	if sg.unguardable || sg.stopped {
+		t.Fatalf("a 1 MB call in padded 1-byte fragments was given up on (unguardable=%v, stopped=%v)", sg.unguardable, sg.stopped)
+	}
+	if peak > maxHeldEventBytes {
+		t.Errorf("the guard held %d bytes, past the %d-byte cap", peak, maxHeldEventBytes)
+	}
+	raw := string(out)
+	if strings.Contains(raw, "900-12-3456") {
+		t.Fatal("the value reached the caller")
+	}
+	if _, args, _ := openAIStreamParts(t, raw); args[0] != want {
+		t.Errorf("arguments altered: got %d bytes, want the unstreamed guard's %d", len(args[0]), len(want))
+	}
+}

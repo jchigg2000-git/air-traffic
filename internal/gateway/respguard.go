@@ -703,13 +703,21 @@ func openAIGuardJSON(g *responseGuard, doc map[string]any) (changed bool) {
 		for j, c := range calls {
 			tc, _ := c.(map[string]any)
 			fn, _ := tc["function"].(map[string]any)
-			args, ok := fn["arguments"].(string)
-			if !ok {
-				continue
-			}
-			if out, diff := guardToolInputJSON(g, openAIArgumentsPath(index, j), args); diff {
-				fn["arguments"] = out
-				changed = true
+			switch args := fn["arguments"].(type) {
+			case nil:
+			case string:
+				if out, diff := guardToolInputJSON(g, openAIArgumentsPath(index, j), args); diff {
+					fn["arguments"] = out
+					changed = true
+				}
+			default:
+				// A vendor or proxy that sends the arguments as a JSON object
+				// rather than a string: walked the same way, and relayed in
+				// the shape it came in.
+				if v, diff := guardJSONLeaves(g, args, openAIArgumentsPath(index, j)); diff {
+					fn["arguments"] = v
+					changed = true
+				}
 			}
 		}
 	}
@@ -1380,11 +1388,23 @@ func anthropicInputDelta(index int, input string) []byte {
 // partial JSON document until the call ends, which for OpenAI is the choice's
 // finish_reason (or [DONE], a vendor error, the end of the stream). So the
 // chunk that starts a call — its id and name — is held as the call's place,
-// each later fragment is taken out of its chunk (a chunk left with nothing
-// else is dropped, so the cap counts the arguments, not each fragment's
-// framing), and when the call ends the joined arguments are walked leaf by
-// leaf, as an unstreamed reply's are, and go out whole in the first chunk:
-// masked if a value was found, as the vendor wrote them if not.
+// each later fragment is taken out of its chunk, and when the call ends the
+// joined arguments are walked leaf by leaf, as an unstreamed reply's are, and
+// go out whole in the first chunk: masked if a value was found, as the vendor
+// wrote them if not. A chunk left with nothing but framing once its fragment
+// is out is dropped, as Anthropic's input_json_delta events are, so the cap
+// counts the arguments, not each fragment's framing. Framing is what a vendor
+// puts on every chunk: the index, null or empty values (an empty content, an
+// empty delta), a repeated role, Azure's content_filter_results /
+// content_filter_offsets. A chunk that still carries anything else — text, a
+// finish_reason, another call — waits whole, and counts.
+//
+// Arguments sent as a JSON object rather than a string (non-conforming
+// vendors and proxies) are whole as they arrive, so they are walked leaf by
+// leaf where they are, and stay an object in their own chunk. A call whose
+// first chunk carried an object and whose later fragments are strings gets
+// its joined strings as one more entry for the same call at the end of that
+// chunk's tool_calls, so nothing the vendor sent is overwritten.
 //
 // While a call is held every later event waits behind it in one queue, in
 // the vendor's order. Text the choice was still holding when its first call
@@ -1447,7 +1467,12 @@ type openAICall struct {
 	tc    map[string]any
 	w     *openAIWaiting
 	input strings.Builder
-	ready bool
+	// delta is the call's choice delta in its first chunk. sawString: the
+	// vendor sent this call at least one arguments string (rather than none,
+	// or only a JSON object, which is scanned where it is).
+	delta     map[string]any
+	sawString bool
+	ready     bool
 	// counted is what this call adds to heldBytes now.
 	counted int
 }
@@ -1509,9 +1534,9 @@ func (o *openAIEventGuard) event(ev map[string]any) (before [][]byte, changed bo
 			out = o.place(o.g.add(path, path, index, content))
 		}
 		if tcs, ok := delta["tool_calls"].([]any); ok {
-			kept, s, started := o.toolCalls(ev, index, tcs)
+			kept, s, started, masked := o.toolCalls(ev, delta, index, tcs)
 			stripped = stripped || s
-			changed = changed || s || o.take != nil
+			changed = changed || s || masked || o.take != nil
 			if len(kept) == 0 {
 				delete(delta, "tool_calls")
 			} else {
@@ -1562,8 +1587,9 @@ func (o *openAIEventGuard) flushReady() [][]byte {
 // toolCalls handles one choice's delta.tool_calls: a call seen for the first
 // time makes this chunk its place (o.take); a later fragment's arguments are
 // taken out and kept with the call. It returns the entries left, whether any
-// arguments were taken out, and whether this is the choice's first call.
-func (o *openAIEventGuard) toolCalls(ev map[string]any, choice int, tcs []any) (kept []any, stripped, started bool) {
+// arguments were taken out, whether this is the choice's first call, and
+// whether arguments sent as an object were masked in place.
+func (o *openAIEventGuard) toolCalls(ev, delta map[string]any, choice int, tcs []any) (kept []any, stripped, started, masked bool) {
 	first := true
 	for _, c := range o.calls {
 		first = first && c.choice != choice
@@ -1584,6 +1610,14 @@ func (o *openAIEventGuard) toolCalls(ev map[string]any, choice int, tcs []any) (
 		key := openAICallKey(choice, n)
 		fn, _ := tc["function"].(map[string]any)
 		args, hasArgs := fn["arguments"].(string)
+		if v := fn["arguments"]; v != nil && !hasArgs {
+			// Arguments sent as a JSON object: whole already, so walked here
+			// and left where they are, in the shape they came in.
+			if nv, diff := guardJSONLeaves(o.g, v, openAIArgumentsPath(choice, n)); diff && o.g.action == actionMask {
+				fn["arguments"] = nv
+				masked = true
+			}
+		}
 		if o.unscanned[key] {
 			kept = append(kept, tc)
 			continue
@@ -1594,7 +1628,7 @@ func (o *openAIEventGuard) toolCalls(ev map[string]any, choice int, tcs []any) (
 			if o.take == nil {
 				o.take = &openAIWaiting{doc: ev}
 			}
-			call = &openAICall{choice: choice, index: n, tc: tc, w: o.take}
+			call = &openAICall{choice: choice, index: n, tc: tc, w: o.take, delta: delta, sawString: hasArgs}
 			o.calls[key] = call
 			o.take.calls = append(o.take.calls, call)
 			call.input.WriteString(args)
@@ -1604,6 +1638,7 @@ func (o *openAIEventGuard) toolCalls(ev map[string]any, choice int, tcs []any) (
 			continue
 		}
 		if hasArgs {
+			call.sawString = true
 			call.input.WriteString(args)
 			call.counted += len(args)
 			o.heldBytes += len(args)
@@ -1617,7 +1652,7 @@ func (o *openAIEventGuard) toolCalls(ev map[string]any, choice int, tcs []any) (
 			kept = append(kept, tc)
 		}
 	}
-	return kept, stripped, started
+	return kept, stripped, started, masked
 }
 
 // tailFields gives every field of the channel at path that has ended with its
@@ -1692,24 +1727,37 @@ func (o *openAIEventGuard) closeCall(key string, scan bool) {
 	o.heldBytes -= c.counted
 	c.counted = 0
 	out := raw
-	if scan {
+	if !scan {
+		o.unscanned[key] = true
+		o.g.unscanned = true
+	} else if c.sawString {
 		if masked, diff := guardToolInputJSON(o.g, openAIArgumentsPath(c.choice, c.index), raw); diff && o.g.action == actionMask {
 			out = masked
 		}
-	} else {
-		o.unscanned[key] = true
-		o.g.unscanned = true
 	}
 	c.ready = true
+	if !c.sawString {
+		// No arguments string came: the call's arguments were absent, or an
+		// object already scanned where it is. Nothing to write.
+		return
+	}
 	fn, _ := c.tc["function"].(map[string]any)
-	if fn == nil {
+	switch v := fn["arguments"]; v.(type) {
+	case nil, string:
+		if fn == nil {
+			fn = map[string]any{}
+			c.tc["function"] = fn
+		}
+		fn["arguments"] = out
+	default:
+		// The first chunk carried an object, the strings came later: they go
+		// out as one more entry for the call, so the object is not overwritten.
 		if out == "" {
 			return
 		}
-		fn = map[string]any{}
-		c.tc["function"] = fn
+		list, _ := c.delta["tool_calls"].([]any)
+		c.delta["tool_calls"] = append(list, map[string]any{"index": c.index, "function": map[string]any{"arguments": out}})
 	}
-	fn["arguments"] = out
 	if c.w.size > 0 { // its chunk is queued: held until it reaches the head
 		c.counted = len(out)
 		c.w.size += c.counted
@@ -1842,24 +1890,48 @@ func (o *openAIEventGuard) finish() [][]byte {
 	return o.flushReady()
 }
 
-// emptyChoice reports whether a stream choice carries nothing: no finish
-// reason, no logprobs, a delta with no value in it.
+// emptyChoice reports whether a stream choice, its argument fragments taken
+// out, carries nothing but framing: no finish reason, no logprobs, a delta
+// with no value in it but empty ones and a role, and per-chunk annotations a
+// vendor puts on every chunk (Azure's content_filter_results / _offsets).
 func emptyChoice(cm map[string]any) bool {
 	for k, v := range cm {
-		if k == "index" || v == nil {
-			continue
-		}
-		d, ok := v.(map[string]any)
-		if k != "delta" || !ok {
-			return false
-		}
-		for _, dv := range d {
-			if dv != nil {
+		switch {
+		case k == "finish_reason":
+			if v != nil {
 				return false
 			}
+		case k == "index", k == "content_filter_results", k == "content_filter_offsets", vacuous(v):
+		case k == "delta":
+			d, ok := v.(map[string]any)
+			if !ok {
+				return false
+			}
+			for dk, dv := range d {
+				if _, isRole := dv.(string); !(dk == "role" && isRole) && !vacuous(dv) {
+					return false
+				}
+			}
+		default:
+			return false
 		}
 	}
 	return true
+}
+
+// vacuous reports whether a JSON value is null or empty ("", {}, []).
+func vacuous(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return true
+	case string:
+		return x == ""
+	case map[string]any:
+		return len(x) == 0
+	case []any:
+		return len(x) == 0
+	}
+	return false
 }
 
 // onlyIndex reports whether a delta tool call has nothing left but its index.
