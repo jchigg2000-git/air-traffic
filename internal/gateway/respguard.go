@@ -1396,7 +1396,8 @@ func anthropicInputDelta(index int, input string) []byte {
 // counts the arguments, not each fragment's framing. Framing is what a vendor
 // puts on every chunk: the index, null or empty values (an empty content, an
 // empty delta), a repeated role, Azure's content_filter_results /
-// content_filter_offsets. A chunk that still carries anything else — text, a
+// content_filter_offsets, and a call's id, type or function.name repeated
+// unchanged (foldRepeats). A chunk that still carries anything else — text, a
 // finish_reason, another call — waits whole, and counts.
 //
 // Arguments sent as a JSON object rather than a string (non-conforming
@@ -1473,6 +1474,9 @@ type openAICall struct {
 	delta     map[string]any
 	sawString bool
 	ready     bool
+	// seen is the last id, type and function.name the call carried, so a
+	// fragment that repeats them unchanged can be folded (foldRepeats).
+	seen map[string]string
 	// counted is what this call adds to heldBytes now.
 	counted int
 }
@@ -1629,6 +1633,8 @@ func (o *openAIEventGuard) toolCalls(ev, delta map[string]any, choice int, tcs [
 				o.take = &openAIWaiting{doc: ev}
 			}
 			call = &openAICall{choice: choice, index: n, tc: tc, w: o.take, delta: delta, sawString: hasArgs}
+			call.seen = map[string]string{}
+			call.foldRepeats(tc, fn) // records the first chunk's values; nothing to fold yet
 			o.calls[key] = call
 			o.take.calls = append(o.take.calls, call)
 			call.input.WriteString(args)
@@ -1637,22 +1643,58 @@ func (o *openAIEventGuard) toolCalls(ev, delta map[string]any, choice int, tcs [
 			kept = append(kept, tc)
 			continue
 		}
+		took := false
 		if hasArgs {
 			call.sawString = true
 			call.input.WriteString(args)
 			call.counted += len(args)
 			o.heldBytes += len(args)
 			delete(fn, "arguments")
-			if len(fn) == 0 {
+			took = true
+		}
+		if call.foldRepeats(tc, fn) {
+			took = true
+		}
+		if took {
+			stripped = true
+			if fn != nil && len(fn) == 0 {
 				delete(tc, "function")
 			}
-			stripped = true
 		}
 		if !onlyIndex(tc) {
 			kept = append(kept, tc)
 		}
 	}
 	return kept, stripped, started, masked
+}
+
+// foldRepeats takes out of a later fragment of a call the id, type and
+// function.name values that repeat, unchanged, the last ones the call carried
+// (some vendors put them on every fragment). They carry nothing new, so like
+// the fragment's arguments they are not held or counted, and a chunk left
+// with nothing else is dropped. A value that differs is not a repeat: it
+// stays where the vendor put it, and is what later fragments are compared
+// with. Only string values are folded. On the call's first chunk it just
+// records the values. It reports whether it took anything out.
+func (c *openAICall) foldRepeats(tc, fn map[string]any) (took bool) {
+	fold := func(m map[string]any, field, key string) {
+		v, ok := m[field].(string)
+		if !ok {
+			return
+		}
+		if last, seen := c.seen[key]; seen && last == v {
+			delete(m, field)
+			took = true
+			return
+		}
+		c.seen[key] = v
+	}
+	fold(tc, "id", "id")
+	fold(tc, "type", "type")
+	if fn != nil {
+		fold(fn, "name", "name")
+	}
+	return took
 }
 
 // tailFields gives every field of the channel at path that has ended with its

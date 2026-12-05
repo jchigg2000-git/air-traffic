@@ -495,8 +495,10 @@ A streamed call ends at its choice's `finish_reason`, so the chunk that starts i
 waits there, each later `delta.tool_calls[].function.arguments` fragment is taken out of its chunk,
 and the joined arguments go out whole in the first chunk. A chunk left with only framing is dropped,
 as Anthropic's input deltas are, so the cap counts the arguments and not the chunks: framing is
-null or empty values, a repeated `role`, and Azure's `content_filter_results` /
-`content_filter_offsets` (dropped with the chunk). A chunk with anything else in it waits whole and
+null or empty values, a repeated `role`, Azure's `content_filter_results` /
+`content_filter_offsets` (dropped with the chunk), and a call's `id`, `type` or `function.name`
+repeated unchanged on a later fragment (some vendors send them on every one; a fragment that
+changes one keeps it). A chunk with anything else in it waits whole and
 counts. Arguments sent as a JSON object instead of a string (some vendors and proxies) are walked
 the same way where they arrive and stay an object. Every
 chunk after it waits behind it, in the vendor's order; text the choice was still holding when the

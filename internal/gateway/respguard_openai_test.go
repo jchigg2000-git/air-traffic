@@ -569,3 +569,122 @@ func TestResponseGuardOpenAIToolArgumentsPaddedChunksUnderTheCap(t *testing.T) {
 		t.Errorf("arguments altered: got %d bytes, want the unstreamed guard's %d", len(args[0]), len(want))
 	}
 }
+
+// A vendor that repeats the call's id, type and function.name on every
+// fragment and cuts a 1 MB arguments string into 1-byte fragments: the
+// repeats carry nothing new, so they are folded into the held first chunk and
+// not counted; the call is scanned under the 4 MB cap — not refused under
+// fail-closed — and what the guard holds never passes the cap. Before, every
+// such chunk was held whole and counted, and the call was given up on.
+func TestResponseGuardOpenAIToolArgumentsRepeatedCallFieldsUnderTheCap(t *testing.T) {
+	input := `{"blob":"` + strings.Repeat("lorem ipsum ", (1<<20)/12) + `SSN 900-12-3456"}`
+	want, _ := maskedArgs(t, input)
+	g := newTestResponseGuard(actionMask)
+	o := &openAIEventGuard{g: g}
+	sg := &sseGuard{g: g, eg: o, failClosed: true}
+	chunk := func(delta, finish string) []byte {
+		return []byte(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1789000000,"model":"test-model",` +
+			`"choices":[{"index":0,"delta":` + delta + `,"logprobs":null,"finish_reason":` + finish + `}]}` + "\n\n")
+	}
+	held := func() (n int) {
+		for _, w := range o.queue {
+			n += len(w.ev) + len(w.text)
+		}
+		for _, c := range o.calls {
+			n += c.input.Len()
+		}
+		return n + len(sg.buf)
+	}
+	var out []byte
+	peak := 0
+	feed := func(b []byte) {
+		out = append(out, sg.feed(b)...)
+		peak = max(peak, held())
+	}
+	feed(chunk(`{"role":"assistant","content":null}`, "null"))
+	for i := 0; i < len(input); i++ {
+		tc := `{"index":0,"id":"call_0","type":"function","function":{"name":"write","arguments":` + mustJSON(input[i:i+1]) + `}}`
+		feed(chunk(`{"tool_calls":[`+tc+`]}`, "null"))
+		if sg.stopped {
+			break
+		}
+	}
+	feed(chunk(`{}`, `"tool_calls"`))
+	feed([]byte("data: [DONE]\n\n"))
+	out = append(out, sg.end()...)
+
+	if sg.unguardable || sg.stopped {
+		t.Fatalf("a 1 MB call in 1-byte fragments repeating id/type/name was given up on (unguardable=%v, stopped=%v)", sg.unguardable, sg.stopped)
+	}
+	if peak > maxHeldEventBytes {
+		t.Errorf("the guard held %d bytes, past the %d-byte cap", peak, maxHeldEventBytes)
+	}
+	raw := string(out)
+	if strings.Contains(raw, "900-12-3456") {
+		t.Fatal("the value reached the caller")
+	}
+	if _, args, _ := openAIStreamParts(t, raw); args[0] != want {
+		t.Errorf("arguments altered: got %d bytes, want the unstreamed guard's %d", len(args[0]), len(want))
+	}
+}
+
+// A fragment that changes a call's id, type or name is not a repeat: it goes
+// out as the vendor sent it, in its place, and only later fragments repeating
+// the new value are folded.
+func TestResponseGuardOpenAIToolCallChangedFieldsKept(t *testing.T) {
+	head := `data: {"id":"c","choices":[{"index":0,"delta":`
+	frag := func(id, typ, name, args string) string {
+		return head + `{"tool_calls":[{"index":0,"id":"` + id + `","type":"` + typ + `","function":{"name":"` + name +
+			`","arguments":` + mustJSON(args) + `}}]},"finish_reason":null}]}` + "\n\n"
+	}
+	stream := frag("call_0", "function", "note", `{"x":"900-12-`) +
+		frag("call_0", "function", "note", `34`) +
+		frag("call_9", "function", "note", `56`) +
+		frag("call_9", "function", "memo", `"`) +
+		frag("call_9", "function", "memo", `}`) +
+		head + `{},"finish_reason":"tool_calls"}]}` + "\n\n" + "data: [DONE]\n\n"
+	for _, feed := range []int{1, 23, 4096} {
+		raw, sg := guardOpenAIStream(actionMask, stream, feed, true)
+		if sg.unguardable || strings.Contains(raw, "900-12-3456") {
+			t.Fatalf("feed %d: unguardable=%v or the value reached the caller: %s", feed, sg.unguardable, raw)
+		}
+		var ids, names []string
+		for _, ev := range sseEvents(raw) {
+			data, _ := strings.CutPrefix(strings.TrimSpace(ev), "data: ")
+			if data == "[DONE]" {
+				continue
+			}
+			var c struct {
+				Choices []struct {
+					Delta struct {
+						ToolCalls []struct {
+							ID       string `json:"id"`
+							Function struct {
+								Name string `json:"name"`
+							} `json:"function"`
+						} `json:"tool_calls"`
+					} `json:"delta"`
+				} `json:"choices"`
+			}
+			if err := json.Unmarshal([]byte(data), &c); err != nil {
+				t.Fatalf("malformed chunk %q: %v", data, err)
+			}
+			for _, ch := range c.Choices {
+				for _, tc := range ch.Delta.ToolCalls {
+					if tc.ID != "" {
+						ids = append(ids, tc.ID)
+					}
+					if tc.Function.Name != "" {
+						names = append(names, tc.Function.Name)
+					}
+				}
+			}
+		}
+		if strings.Join(ids, ",") != "call_0,call_9" || strings.Join(names, ",") != "note,memo" {
+			t.Errorf("feed %d: ids %v, names %v; want each change kept once, repeats folded", feed, ids, names)
+		}
+		if _, args, _ := openAIStreamParts(t, raw); args[0] != `{"x":"[SSN]"}` {
+			t.Errorf("feed %d: args %q", feed, args[0])
+		}
+	}
+}
