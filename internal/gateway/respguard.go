@@ -79,7 +79,10 @@ type responseGuard struct {
 	action   string // mask | block | detect
 	holdback int
 
-	channels   map[string]*textChannel
+	channels map[string]*textChannel
+	// received counts the streamed text bytes added per field path, so a
+	// field that resumes a path reports offsets from the start of its text.
+	received   map[string]int
 	redactions []Redaction
 	scanTime   time.Duration
 	// blocked is set when action is block and a detection became releasable.
@@ -189,9 +192,16 @@ func (g *responseGuard) add(key, path string, index int, delta string) []piece {
 		if last != nil {
 			last.ended = true
 		}
-		last = &heldField{path: path, index: index}
+		// A field resuming a path that already had text (an OpenAI choice's
+		// content after a tool call) counts its offsets on from there, as
+		// the unstreamed guard counts them from the start of the text.
+		last = &heldField{path: path, index: index, released: g.received[path]}
 		ch.fields = append(ch.fields, last)
 	}
+	if g.received == nil {
+		g.received = map[string]int{}
+	}
+	g.received[path] += len(delta)
 	ch.pending += delta
 	last.held += len(delta)
 	return g.release(ch, false)
@@ -333,7 +343,9 @@ func (g *responseGuard) release(ch *textChannel, final bool) []piece {
 // A span that crosses from one field into the next is reported once per
 // field, each part with offsets into its own field: there is no single path
 // for it. The first part becomes the placeholder and the rest is removed, so
-// a client that joins the blocks reads one "[SSN]" where one value was.
+// a client that joins the blocks reads one "[SSN]" where one value was. Two
+// fields with the same path are one text (an OpenAI choice's content, resumed
+// after a tool call): a span across them is reported once.
 //
 // It drops the fields that are done and returns one piece per field that
 // released text or became done, in order.
@@ -344,6 +356,8 @@ func (ch *textChannel) split(window string, base, cut int, apply []detect.Span, 
 		kept    []*heldField
 		settled = true // every earlier field is done
 		off     = base
+		// reported maps a span of apply to its report in found.
+		reported = map[int]int{}
 	)
 	for _, f := range ch.fields {
 		start := off
@@ -356,11 +370,19 @@ func (ch *textChannel) split(window string, base, cut int, apply []detect.Span, 
 			with       string
 		}
 		var edits []edit
-		for _, sp := range apply {
+		for k, sp := range apply {
 			a, b := max(sp.Start, start), min(sp.End, start+n)
 			if a >= b {
 				continue
 			}
+			if i, ok := reported[k]; ok && found[i].Path == f.path {
+				// The same field again (an OpenAI choice's text resumed after a
+				// tool call): one value, one report, its end in this part.
+				found[i].End = f.released + b - start
+				edits = append(edits, edit{a - start, b - start, ""})
+				continue
+			}
+			reported[k] = len(found)
 			found = append(found, Redaction{
 				Path: f.path, Type: sp.Type,
 				Start: f.released + a - start, End: f.released + b - start,

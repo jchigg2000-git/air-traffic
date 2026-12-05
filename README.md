@@ -503,7 +503,8 @@ counts. Arguments sent as a JSON object instead of a string (some vendors and pr
 the same way where they arrive and stay an object. Every
 chunk after it waits behind it, in the vendor's order; text the choice was still holding when the
 call started goes out ahead of it, and text after the call is still scanned joined to the text
-before it. Arguments past the cap go out unscanned and mark the reply unguardable, as Anthropic
+before it, and reported as the unstreamed guard reports it: offsets from the start of the choice's
+text, and a value split across the call reported once. Arguments past the cap go out unscanned and mark the reply unguardable, as Anthropic
 input does.
 
 **What it does to the wire.** Events that carry no guarded text pass byte-for-byte. A text delta

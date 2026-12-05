@@ -688,3 +688,63 @@ func TestResponseGuardOpenAIToolCallChangedFieldsKept(t *testing.T) {
 		}
 	}
 }
+
+// Spans reported for a choice's text around a tool call are the unstreamed
+// guard's: a value after the call is reported at its offset from the start of
+// the reply's text, not from 0 again, and a value split across the call is
+// reported once. Before, the first restarted at 0 and the second came twice.
+func TestResponseGuardOpenAISpansAroundToolCall(t *testing.T) {
+	cases := []struct{ pre, post string }{
+		{"The number on file is SSN 900-12-", "3456, done."},
+		{"Before the call, nothing. ", "After it: SSN 900-12-3456 and phone 415-555-0132."},
+		{"First SSN 900-12-3456, then ", "a second SSN 900-12-3457 after the call."},
+		{"", "Only after: SSN 900-12-3456."},
+		{"Split mid-value SSN 9", "00-12-3456 here, and " + strings.Repeat("filler ", 30) + "SSN 900-12-3458."},
+	}
+	textSpans := func(rs []Redaction) string {
+		var out []string
+		for _, r := range rs {
+			if r.Path == openAITextPath(0) {
+				out = append(out, fmt.Sprintf("%s@%d-%d", r.Type, r.Start, r.End))
+			}
+		}
+		sort.Strings(out)
+		return strings.Join(out, " ")
+	}
+	for _, c := range cases {
+		g := newTestResponseGuard(actionMask)
+		doc, _ := decodeObject([]byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":` + mustJSON(c.pre+c.post) +
+			`,"tool_calls":[{"id":"call_0","type":"function","function":{"name":"note","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`))
+		openAIGuardJSON(g, doc)
+		want := textSpans(g.redactions)
+		if want == "" {
+			t.Fatalf("%q: the unstreamed guard found nothing", c.pre+c.post)
+		}
+		head := `data: {"id":"c","choices":[{"index":0,"delta":`
+		for _, size := range []int{1, 3, 7, 1000} {
+			stream := head + `{"role":"assistant","content":""},"finish_reason":null}]}` + "\n\n"
+			for _, part := range fragments(c.pre, size) {
+				stream += head + `{"content":` + mustJSON(part) + `},"finish_reason":null}]}` + "\n\n"
+			}
+			stream += head + `{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"note","arguments":"{"}}]},"finish_reason":null}]}` + "\n\n" +
+				head + `{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":null}]}` + "\n\n"
+			for _, part := range fragments(c.post, size) {
+				stream += head + `{"content":` + mustJSON(part) + `},"finish_reason":null}]}` + "\n\n"
+			}
+			stream += head + `{},"finish_reason":"tool_calls"}]}` + "\n\n" + "data: [DONE]\n\n"
+			for _, feed := range []int{1, 64, 1 << 16} {
+				raw, sg := guardOpenAIStream(actionMask, stream, feed, true)
+				if got := textSpans(sg.g.redactions); got != want {
+					t.Errorf("%q, text cut every %d, fed %d: streamed spans %q, unstreamed %q", c.pre+"|"+c.post, size, feed, got, want)
+				}
+				if text, _, _ := openAIStreamParts(t, raw); strings.Contains(text, "900-12-345") || strings.Contains(text, "415-555-0132") || strings.Contains(text, "00-12-3456") {
+					t.Errorf("%q, text cut every %d, fed %d: a value reached the caller", c.pre+"|"+c.post, size, feed)
+				}
+				// Detect reports the same spans and relays the text untouched.
+				if _, dg := guardOpenAIStream(actionDetect, stream, feed, true); textSpans(dg.g.redactions) != want {
+					t.Errorf("%q detect, text cut every %d, fed %d: streamed spans %q, unstreamed %q", c.pre+"|"+c.post, size, feed, textSpans(dg.g.redactions), want)
+				}
+			}
+		}
+	}
+}

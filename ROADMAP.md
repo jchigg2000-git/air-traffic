@@ -207,10 +207,6 @@ budget) · Appendix
     by leaf; OpenAI arguments sent as a JSON object are walked where they arrive). Leaves are
     scanned apart, so a value split across two leaves, or between text and a tool's input, is not
     joined.
-  - **Streamed OpenAI text around a tool call: report offsets and duplicates.** Logged by the
-    review of `7422cc7`, not yet fixed: the redaction offsets for a choice's text after a tool call
-    restart from 0, and a value split across the call is reported twice. That review found the
-    mask right and only the report off; not re-checked since.
   - **Open question for the owner: should fail-closed refuse a reply whose run of text was cut?**
     `CLAUDE-ORIGIN`. A stream that holds more than 4 MB of events and tool input behind a text tail
     has its run of text ended there, and a value split at that point is scanned in two halves and
