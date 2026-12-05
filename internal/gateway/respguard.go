@@ -1430,8 +1430,8 @@ func anthropicInputDelta(index int, input string) []byte {
 // chunk's tool_calls, so nothing the vendor sent is overwritten.
 //
 // While a call is held every later event waits behind it in one queue, in
-// the vendor's order. Text the choice was still holding when its first call
-// started has a place in the queue ahead of the call; text after it stays in
+// the vendor's order. Text the choice was still holding when any of its calls
+// started has a place in the queue ahead of that call; text after it stays in
 // the same channel, so a value is still joined across the call. The queue and
 // the arguments together are capped at maxHeldEventBytes: past it every call
 // still arriving goes out unscanned and makes the stream unguardable
@@ -1451,7 +1451,7 @@ type openAIEventGuard struct {
 	// every later event waits too. ready is what event and finish hand back.
 	queue []*openAIWaiting
 	ready [][]byte
-	// tails maps a text field that ended when its choice's first tool call
+	// tails maps a text field that ended when one of its choice's tool calls
 	// started, its tail still held, to its place in the queue.
 	tails map[*heldField]*openAIWaiting
 	// calls are the tool calls whose arguments are still arriving, by
@@ -1569,10 +1569,12 @@ func (o *openAIEventGuard) event(ev map[string]any) (before [][]byte, changed bo
 				delta["tool_calls"] = kept
 			}
 			if started && o.g.action != actionDetect {
-				// The choice's first call: the text before it goes out ahead
-				// of it — what is released now in a chunk of ours (this one
-				// is the call's place, and waits), the held tail in a place
-				// of its own in the queue.
+				// A call starts: the text before it goes out ahead of it —
+				// what is released now in a chunk of ours (this one is the
+				// call's place, and waits), the held tail in a place of its
+				// own in the queue. Every call, not just the choice's first:
+				// text held between two calls would otherwise come out after
+				// the second.
 				pre := out + o.place(o.g.end(path, path))
 				out = ""
 				if pre != "" {
@@ -1613,16 +1615,9 @@ func (o *openAIEventGuard) flushReady() [][]byte {
 // toolCalls handles one choice's delta.tool_calls: a call seen for the first
 // time makes this chunk its place (o.take); a later fragment's arguments are
 // taken out and kept with the call. It returns the entries left, whether any
-// arguments were taken out, whether this is the choice's first call, and
+// arguments were taken out, whether a call started here, and
 // whether arguments sent as an object were masked in place.
 func (o *openAIEventGuard) toolCalls(ev, delta map[string]any, choice int, tcs []any) (kept []any, stripped, started, masked bool) {
-	first := true
-	for _, c := range o.calls {
-		first = first && c.choice != choice
-	}
-	for key := range o.unscanned {
-		first = first && !strings.HasPrefix(key, strconv.Itoa(choice)+"/")
-	}
 	for j, x := range tcs {
 		tc, ok := x.(map[string]any)
 		if !ok {
@@ -1650,7 +1645,7 @@ func (o *openAIEventGuard) toolCalls(ev, delta map[string]any, choice int, tcs [
 		}
 		call := o.calls[key]
 		if call == nil {
-			started = started || first
+			started = true
 			if o.take == nil {
 				o.take = &openAIWaiting{doc: ev}
 			}

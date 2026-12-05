@@ -501,7 +501,7 @@ repeated unchanged on a later fragment (some vendors send them on every one; a f
 changes one keeps it). A chunk with anything else in it waits whole and
 counts. Arguments sent as a JSON object instead of a string (some vendors and proxies) are walked
 the same way where they arrive and stay an object. Every
-chunk after it waits behind it, in the vendor's order; text the choice was still holding when the
+chunk after it waits behind it, in the vendor's order; text the choice was still holding when each
 call started goes out ahead of it, and text after the call is still scanned joined to the text
 before it, and reported as the unstreamed guard reports it: offsets from the start of the choice's
 text, and a value split across the call reported once. Arguments past the cap go out unscanned and mark the reply unguardable, as Anthropic

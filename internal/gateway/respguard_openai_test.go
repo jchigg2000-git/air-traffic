@@ -748,3 +748,116 @@ func TestResponseGuardOpenAISpansAroundToolCall(t *testing.T) {
 		}
 	}
 }
+
+// openAIStreamOrder lists what a stream carries, in order, as a client sees
+// it: "text:<content>" (consecutive text joined), "call<n>" for the chunk that
+// starts call n, "finish" and "done". Later fragments of a call are skipped.
+func openAIStreamOrder(t *testing.T, raw string) []string {
+	t.Helper()
+	var out []string
+	seen := map[int]bool{}
+	for _, ev := range sseEvents(raw) {
+		data, _ := strings.CutPrefix(strings.TrimSpace(ev), "data: ")
+		if data == "[DONE]" {
+			out = append(out, "done")
+			continue
+		}
+		var c struct {
+			Choices []struct {
+				Delta struct {
+					Content   string `json:"content"`
+					ToolCalls []struct {
+						Index int `json:"index"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+				FinishReason *string `json:"finish_reason"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(data), &c); err != nil {
+			t.Fatalf("malformed chunk %q: %v", data, err)
+		}
+		for _, ch := range c.Choices {
+			if s := ch.Delta.Content; s != "" {
+				if n := len(out); n > 0 && strings.HasPrefix(out[n-1], "text:") {
+					out[n-1] += s
+				} else {
+					out = append(out, "text:"+s)
+				}
+			}
+			for _, tc := range ch.Delta.ToolCalls {
+				if !seen[tc.Index] {
+					seen[tc.Index] = true
+					out = append(out, fmt.Sprintf("call%d", tc.Index))
+				}
+			}
+			if ch.FinishReason != nil {
+				out = append(out, "finish")
+			}
+		}
+	}
+	return out
+}
+
+// Text between two tool calls of one choice reaches the caller between them,
+// as the vendor sent it — not after the second call, which is where its held
+// tail used to come out — and a value split inside it is still masked. So
+// does text between the second and third, and a value split across a call.
+func TestResponseGuardOpenAITextBetweenToolCallsKeepsOrder(t *testing.T) {
+	type seg struct {
+		text string // text the vendor sends before the call; "" for none
+		call bool
+	}
+	cases := []struct {
+		vendor []seg
+		want   []string
+	}{
+		{
+			[]seg{{"Looking it up. ", true}, {"Then SSN 900-12-3456 noted. ", true}, {"All done.", false}},
+			[]string{"text:Looking it up. ", "call0", "text:Then SSN [SSN] noted. ", "call1", "text:All done.", "finish", "done"},
+		},
+		{
+			[]seg{{"", true}, {"Phone 415-555-0132 and SSN 900-12-3456.", true}, {"", true}, {"x", false}},
+			[]string{"call0", "text:Phone [PHONE] and SSN [SSN].", "call1", "call2", "text:x", "finish", "done"},
+		},
+	}
+	head := `data: {"id":"c","choices":[{"index":0,"delta":`
+	for ci, c := range cases {
+		for _, size := range []int{1, 2, 5, 11, 1000} {
+			stream := head + `{"role":"assistant","content":""},"finish_reason":null}]}` + "\n\n"
+			n := 0
+			for _, s := range c.vendor {
+				for _, part := range fragments(s.text, size) {
+					stream += head + `{"content":` + mustJSON(part) + `},"finish_reason":null}]}` + "\n\n"
+				}
+				if s.call {
+					stream += head + fmt.Sprintf(`{"tool_calls":[{"index":%d,"id":"call_%d","type":"function","function":{"name":"note","arguments":"{\"v\":"}}]},"finish_reason":null}]}`, n, n) + "\n\n" +
+						head + fmt.Sprintf(`{"tool_calls":[{"index":%d,"function":{"arguments":"\"900-12-3456\"}"}}]},"finish_reason":null}]}`, n) + "\n\n"
+					n++
+				}
+			}
+			stream += head + `{},"finish_reason":"tool_calls"}]}` + "\n\n" + "data: [DONE]\n\n"
+			for _, feed := range []int{1, 64, 1 << 16} {
+				raw, _ := guardOpenAIStream(actionMask, stream, feed, true)
+				if got := openAIStreamOrder(t, raw); strings.Join(got, "|") != strings.Join(c.want, "|") {
+					t.Fatalf("case %d, text cut every %d, fed %d:\n got  %q\n want %q", ci, size, feed, got, c.want)
+				}
+				if _, args, _ := openAIStreamParts(t, raw); args[0] != `{"v":"[SSN]"}` {
+					t.Fatalf("case %d: args %q", ci, args[0])
+				}
+			}
+		}
+	}
+
+	// A value split across the second call is still joined and masked.
+	stream := head + `{"content":"a"},"finish_reason":null}]}` + "\n\n" +
+		head + `{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"note","arguments":"{}"}}]},"finish_reason":null}]}` + "\n\n" +
+		head + `{"content":"SSN 900-12-"},"finish_reason":null}]}` + "\n\n" +
+		head + `{"tool_calls":[{"index":1,"id":"call_1","type":"function","function":{"name":"note","arguments":"{}"}}]},"finish_reason":null}]}` + "\n\n" +
+		head + `{"content":"3456 end"},"finish_reason":null}]}` + "\n\n" +
+		head + `{},"finish_reason":"tool_calls"}]}` + "\n\n" + "data: [DONE]\n\n"
+	raw, _ := guardOpenAIStream(actionMask, stream, 4096, true)
+	got := strings.Join(openAIStreamOrder(t, raw), "|")
+	if strings.Contains(raw, "3456") || !strings.HasPrefix(got, "text:a|call0|text:SSN ") || !strings.Contains(got, "|call1|") {
+		t.Errorf("value split across the second call: %s", got)
+	}
+}

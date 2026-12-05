@@ -198,10 +198,8 @@ budget) · Appendix
   Anthropic or OpenAI-compatible stream has gone through it. `ping` and `citations_delta` are now
   in the tests (shapes from Anthropic's citations docs, 2026-12-04), but other real event types and
   vendor extensions are not.
-  **Found by review 2026-12-05, not fixed (both predate that day's commits):** on the OpenAI
-  path, text held between two tool calls can reach the caller AFTER the second call, out of the
-  vendor's order; and a chunk carrying only padding and no tool fragment, sent between fragments,
-  is still held and counted against the hold cap.
+  **Found by review 2026-12-05, not fixed:** on the OpenAI path, a chunk carrying only padding
+  and no tool fragment, sent between fragments, is still held and counted against the hold cap.
   - **No NER on replies.** In-process detectors only, so `PERSON_NAME` / `ADDRESS` in a reply go
     through. Doing it needs sentence-boundary buffering and a per-window sidecar budget — a
     time-to-first-token decision, which is an owner call.
