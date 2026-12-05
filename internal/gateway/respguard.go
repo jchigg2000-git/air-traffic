@@ -637,13 +637,14 @@ func guardJSONLeaves(g *responseGuard, v any, path string) (any, bool) {
 	return v, false
 }
 
-// guardToolInputJSON scans a streamed tool call's input — its input_json_delta
-// fragments joined — and returns the input to send in their place, and
-// whether it differs. Input that parses is walked leaf by leaf, as an
-// unstreamed reply's is; input that does not (a vendor that broke off
-// mid-call) is scanned as one text, so nothing goes out unscanned.
-func guardToolInputJSON(g *responseGuard, index int, raw string) (string, bool) {
-	path := anthropicInputPath(index)
+// guardToolInputJSON scans a tool call's input given as a JSON string — an
+// Anthropic stream's input_json_delta fragments joined, an OpenAI call's
+// function.arguments (streamed fragments joined, or whole) — and returns the
+// input to send in its place, and whether it differs. Input that parses is
+// walked leaf by leaf, as an unstreamed Anthropic reply's is; input that does
+// not (a vendor that broke off mid-call) is scanned as one text, so nothing
+// goes out unscanned.
+func guardToolInputJSON(g *responseGuard, path, raw string) (string, bool) {
 	if v, ok := decodeValue([]byte(raw)); ok {
 		nv, changed := guardJSONLeaves(g, v, path)
 		if !changed {
@@ -691,13 +692,25 @@ func openAIGuardJSON(g *responseGuard, doc map[string]any) (changed bool) {
 		if !ok {
 			continue
 		}
-		text, ok := msg["content"].(string)
-		if !ok {
-			continue
+		index := jsonInt(cm["index"])
+		if text, ok := msg["content"].(string); ok {
+			if out := g.whole(openAITextPath(index), text); out != text {
+				msg["content"] = out
+				changed = true
+			}
 		}
-		if out := g.whole(openAITextPath(jsonInt(cm["index"])), text); out != text {
-			msg["content"] = out
-			changed = true
+		calls, _ := msg["tool_calls"].([]any)
+		for j, c := range calls {
+			tc, _ := c.(map[string]any)
+			fn, _ := tc["function"].(map[string]any)
+			args, ok := fn["arguments"].(string)
+			if !ok {
+				continue
+			}
+			if out, diff := guardToolInputJSON(g, openAIArgumentsPath(index, j), args); diff {
+				fn["arguments"] = out
+				changed = true
+			}
 		}
 	}
 	return changed
@@ -712,6 +725,9 @@ func anthropicCitationPath(block, n int) string {
 	return fmt.Sprintf("content[%d].citations[%d].cited_text", block, n)
 }
 func openAITextPath(index int) string { return fmt.Sprintf("choices[%d].message.content", index) }
+func openAIArgumentsPath(choice, call int) string {
+	return fmt.Sprintf("choices[%d].message.tool_calls[%d].function.arguments", choice, call)
+}
 
 // dropLogprobs removes a choice's logprobs. They restate the reply token by
 // token, so relaying them beside a masked reply would hand back exactly the
@@ -1211,7 +1227,7 @@ func (a *anthropicEventGuard) closeTool(t *toolCall) {
 	a.heldBytes -= len(raw)
 	t.input.Reset()
 	t.ready = true
-	out, changed := guardToolInputJSON(a.g, t.index, raw)
+	out, changed := guardToolInputJSON(a.g, anthropicInputPath(t.index), raw)
 	if !t.queued {
 		return // detect: the vendor's deltas went out as they came
 	}
@@ -1356,25 +1372,116 @@ func anthropicInputDelta(index int, input string) []byte {
 }
 
 // openAIEventGuard: text lives in choices[].delta.content, one channel per
-// choice index, flushed when that choice reports a finish_reason.
+// choice index, flushed when that choice reports a finish_reason. A tool
+// call's arguments live in choices[].delta.tool_calls[].function.arguments.
 //
-// Deliberately not guarded: tool_calls[].function.arguments (partial JSON, as
-// above) and reasoning / reasoning_content. logprobs are removed rather than
-// relayed, because they restate the masked text.
+// Arguments are guarded as an Anthropic tool call's input is (see
+// anthropicEventGuard), with the same machinery and the same cap. They are a
+// partial JSON document until the call ends, which for OpenAI is the choice's
+// finish_reason (or [DONE], a vendor error, the end of the stream). So the
+// chunk that starts a call — its id and name — is held as the call's place,
+// each later fragment is taken out of its chunk (a chunk left with nothing
+// else is dropped, so the cap counts the arguments, not each fragment's
+// framing), and when the call ends the joined arguments are walked leaf by
+// leaf, as an unstreamed reply's are, and go out whole in the first chunk:
+// masked if a value was found, as the vendor wrote them if not.
+//
+// While a call is held every later event waits behind it in one queue, in
+// the vendor's order. Text the choice was still holding when its first call
+// started has a place in the queue ahead of the call; text after it stays in
+// the same channel, so a value is still joined across the call. The queue and
+// the arguments together are capped at maxHeldEventBytes: past it every call
+// still arriving goes out unscanned and makes the stream unguardable
+// (sg.g.unscanned), and a run of text the cap ended while it still held text
+// marks the reply (sg.g.runCut).
+//
+// Deliberately not guarded: the deprecated delta.function_call.arguments and
+// reasoning / reasoning_content. logprobs are removed rather than relayed,
+// because they restate the masked text.
 type openAIEventGuard struct {
 	g *responseGuard
 	// envelope is the top-level fields of the last chunk seen (id, model,
 	// created…), reused when the guard has to emit a chunk of its own.
 	envelope map[string]any
+
+	// queue is what waits to go out, oldest first; while anything waits,
+	// every later event waits too. ready is what event and finish hand back.
+	queue []*openAIWaiting
+	ready [][]byte
+	// tails maps a text field that ended when its choice's first tool call
+	// started, its tail still held, to its place in the queue.
+	tails map[*heldField]*openAIWaiting
+	// calls are the tool calls whose arguments are still arriving, by
+	// openAICallKey; unscanned the calls given up on at the cap, whose
+	// fragments are relayed as they come.
+	calls     map[string]*openAICall
+	unscanned map[string]bool
+	// take is the chunk the event just handled, when it starts a call: it is
+	// held as that call's place. drop: the chunk carried nothing but argument
+	// fragments, now kept with their call. Set by event, read by hold.
+	take *openAIWaiting
+	drop bool
+	// heldBytes is the size of the queued events plus the arguments held.
+	heldBytes int
+}
+
+// openAIWaiting is one queue entry: an event; a call's first chunk (doc set),
+// sent re-encoded once its calls are ready; or the place an ended text
+// field's tail goes.
+type openAIWaiting struct {
+	ev    []byte
+	doc   map[string]any
+	calls []*openAICall
+	size  int
+
+	field *heldField
+	text  string
+	done  bool
+}
+
+// openAICall is one tool call's arguments, collected until the call ends.
+type openAICall struct {
+	choice, index int
+	// tc is the call's entry in its first chunk; ready writes the arguments
+	// there. w is that chunk's place in the queue.
+	tc    map[string]any
+	w     *openAIWaiting
+	input strings.Builder
+	ready bool
+	// counted is what this call adds to heldBytes now.
+	counted int
+}
+
+func openAICallKey(choice, call int) string { return strconv.Itoa(choice) + "/" + strconv.Itoa(call) }
+
+func (o *openAIEventGuard) init() {
+	if o.calls == nil {
+		o.calls, o.unscanned = map[string]*openAICall{}, map[string]bool{}
+		o.tails = map[*heldField]*openAIWaiting{}
+	}
 }
 
 func (o *openAIEventGuard) event(ev map[string]any) (before [][]byte, changed bool) {
+	o.init()
+	o.take, o.drop = nil, false
 	choices, isChunk := ev["choices"].([]any)
+	_, vendorError := ev["error"]
+	if o.heldBytes > maxHeldEventBytes {
+		// A chunk that ends its choice, or the vendor's error, ends the run of
+		// text anyway: no cut.
+		cuts := !vendorError
+		for _, c := range choices {
+			if cm, _ := c.(map[string]any); cm["finish_reason"] != nil {
+				cuts = false
+			}
+		}
+		o.overflow(cuts)
+	}
 	if !isChunk {
-		if _, vendorError := ev["error"]; vendorError {
+		if vendorError {
 			return o.finish(), false // held text goes out ahead of the vendor's error
 		}
-		return nil, false
+		return o.flushReady(), false
 	}
 	o.envelope = map[string]any{}
 	for k, v := range ev {
@@ -1382,9 +1489,12 @@ func (o *openAIEventGuard) event(ev map[string]any) (before [][]byte, changed bo
 			o.envelope[k] = v
 		}
 	}
+	empty := len(choices) > 0 && ev["usage"] == nil
+	stripped := false
 	for _, c := range choices {
 		cm, ok := c.(map[string]any)
 		if !ok {
+			empty = false
 			continue
 		}
 		changed = dropLogprobs(cm) || changed
@@ -1396,10 +1506,33 @@ func (o *openAIEventGuard) event(ev map[string]any) (before [][]byte, changed bo
 
 		out := ""
 		if hasContent && content != "" {
-			out = o.g.push(path, index, content)
+			out = o.place(o.g.add(path, path, index, content))
+		}
+		if tcs, ok := delta["tool_calls"].([]any); ok {
+			kept, s, started := o.toolCalls(ev, index, tcs)
+			stripped = stripped || s
+			changed = changed || s || o.take != nil
+			if len(kept) == 0 {
+				delete(delta, "tool_calls")
+			} else {
+				delta["tool_calls"] = kept
+			}
+			if started && o.g.action != actionDetect {
+				// The choice's first call: the text before it goes out ahead
+				// of it — what is released now in a chunk of ours (this one
+				// is the call's place, and waits), the held tail in a place
+				// of its own in the queue.
+				pre := out + o.place(o.g.end(path, path))
+				out = ""
+				if pre != "" {
+					o.emit(o.chunk(index, pre))
+				}
+				o.tailFields(path)
+			}
 		}
 		if finished {
-			out += o.g.flush(path)
+			out += o.place(o.g.flushPieces(path))
+			o.closeCalls(index)
 		}
 		switch {
 		case hasContent && (content != "" || out != ""):
@@ -1408,26 +1541,335 @@ func (o *openAIEventGuard) event(ev map[string]any) (before [][]byte, changed bo
 		case out != "":
 			// A finish chunk with no content field of its own: the held text
 			// goes out in a chunk of ours, ahead of it.
-			before = append(before, o.chunk(index, out))
+			o.emit(o.chunk(index, out))
+		}
+		if !emptyChoice(cm) {
+			empty = false
 		}
 	}
-	return before, changed
+	o.drop = empty && stripped && o.take == nil
+	return o.flushReady(), changed
 }
 
-// hold: OpenAI choices are independent channels and the guard never makes
-// an event wait behind another.
-func (o *openAIEventGuard) hold([]byte) bool { return false }
+// flushReady sends what is ready and hands it back.
+func (o *openAIEventGuard) flushReady() [][]byte {
+	o.drain()
+	out := o.ready
+	o.ready = nil
+	return out
+}
 
-func (o *openAIEventGuard) finish() [][]byte {
-	var out [][]byte
-	for _, key := range o.g.open() {
-		for _, p := range o.g.flushPieces(key) {
-			if p.text != "" {
-				out = append(out, o.chunk(p.index, p.text))
+// toolCalls handles one choice's delta.tool_calls: a call seen for the first
+// time makes this chunk its place (o.take); a later fragment's arguments are
+// taken out and kept with the call. It returns the entries left, whether any
+// arguments were taken out, and whether this is the choice's first call.
+func (o *openAIEventGuard) toolCalls(ev map[string]any, choice int, tcs []any) (kept []any, stripped, started bool) {
+	first := true
+	for _, c := range o.calls {
+		first = first && c.choice != choice
+	}
+	for key := range o.unscanned {
+		first = first && !strings.HasPrefix(key, strconv.Itoa(choice)+"/")
+	}
+	for j, x := range tcs {
+		tc, ok := x.(map[string]any)
+		if !ok {
+			kept = append(kept, x)
+			continue
+		}
+		n := j
+		if _, has := tc["index"]; has {
+			n = jsonInt(tc["index"])
+		}
+		key := openAICallKey(choice, n)
+		fn, _ := tc["function"].(map[string]any)
+		args, hasArgs := fn["arguments"].(string)
+		if o.unscanned[key] {
+			kept = append(kept, tc)
+			continue
+		}
+		call := o.calls[key]
+		if call == nil {
+			started = started || first
+			if o.take == nil {
+				o.take = &openAIWaiting{doc: ev}
+			}
+			call = &openAICall{choice: choice, index: n, tc: tc, w: o.take}
+			o.calls[key] = call
+			o.take.calls = append(o.take.calls, call)
+			call.input.WriteString(args)
+			call.counted = len(args)
+			o.heldBytes += len(args)
+			kept = append(kept, tc)
+			continue
+		}
+		if hasArgs {
+			call.input.WriteString(args)
+			call.counted += len(args)
+			o.heldBytes += len(args)
+			delete(fn, "arguments")
+			if len(fn) == 0 {
+				delete(tc, "function")
+			}
+			stripped = true
+		}
+		if !onlyIndex(tc) {
+			kept = append(kept, tc)
+		}
+	}
+	return kept, stripped, started
+}
+
+// tailFields gives every field of the channel at path that has ended with its
+// tail still held a place at the back of the queue. The channel stays open,
+// so text after a call is still scanned joined to the text before it.
+func (o *openAIEventGuard) tailFields(path string) {
+	if ch, ok := o.g.channels[path]; ok {
+		for _, f := range ch.fields {
+			if f.ended && o.tails[f] == nil {
+				w := &openAIWaiting{field: f}
+				o.tails[f] = w
+				o.queue = append(o.queue, w)
 			}
 		}
 	}
-	return out
+}
+
+// place routes released text: text of a field with a place in the queue goes
+// there; the rest is returned, to go out with the current event.
+func (o *openAIEventGuard) place(ps []piece) (own string) {
+	for _, p := range ps {
+		if w := o.tails[p.field]; w != nil {
+			w.text += p.text
+			w.done = p.done
+			continue
+		}
+		own += p.text
+	}
+	return own
+}
+
+// emit sends a chunk of the guard's own: now, or behind what is waiting.
+func (o *openAIEventGuard) emit(b []byte) {
+	if len(o.queue) > 0 {
+		o.push(&openAIWaiting{ev: b})
+		return
+	}
+	o.ready = append(o.ready, b)
+}
+
+func (o *openAIEventGuard) push(w *openAIWaiting) {
+	if w.doc == nil {
+		w.size = len(w.ev)
+	}
+	o.queue = append(o.queue, w)
+	o.heldBytes += w.size
+}
+
+// closeCalls ends the calls of one choice (choice < 0: every call), scanning
+// their arguments.
+func (o *openAIEventGuard) closeCalls(choice int) {
+	keys := make([]string, 0, len(o.calls))
+	for key, c := range o.calls {
+		if choice < 0 || c.choice == choice {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		o.closeCall(key, true)
+	}
+}
+
+// closeCall ends one call. scan: its joined arguments are scanned, and masked
+// when masking; otherwise (the cap) they go out as sent and the stream is
+// unguardable. Either way they are written into the call's first chunk.
+func (o *openAIEventGuard) closeCall(key string, scan bool) {
+	c := o.calls[key]
+	delete(o.calls, key)
+	raw := c.input.String()
+	c.input.Reset()
+	o.heldBytes -= c.counted
+	c.counted = 0
+	out := raw
+	if scan {
+		if masked, diff := guardToolInputJSON(o.g, openAIArgumentsPath(c.choice, c.index), raw); diff && o.g.action == actionMask {
+			out = masked
+		}
+	} else {
+		o.unscanned[key] = true
+		o.g.unscanned = true
+	}
+	c.ready = true
+	fn, _ := c.tc["function"].(map[string]any)
+	if fn == nil {
+		if out == "" {
+			return
+		}
+		fn = map[string]any{}
+		c.tc["function"] = fn
+	}
+	fn["arguments"] = out
+	if c.w.size > 0 { // its chunk is queued: held until it reaches the head
+		c.counted = len(out)
+		c.w.size += c.counted
+		o.heldBytes += c.counted
+	}
+}
+
+// overflow is the cap: every call still arriving goes out unscanned, and a
+// run of text holding the queue ends here (marked, if it held text and cuts).
+func (o *openAIEventGuard) overflow(cuts bool) {
+	keys := make([]string, 0, len(o.calls))
+	for key := range o.calls {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		o.closeCall(key, false)
+	}
+	o.drain()
+	if len(o.queue) == 0 {
+		return
+	}
+	for _, key := range o.g.open() {
+		ch := o.g.channels[key]
+		tailed := false
+		for _, f := range ch.fields {
+			tailed = tailed || o.tails[f] != nil
+		}
+		if !tailed {
+			continue
+		}
+		if cuts && ch.pending != "" {
+			o.g.runCut = true
+		}
+		for _, p := range o.g.flushPieces(key) {
+			if w := o.tails[p.field]; w != nil {
+				w.text += p.text
+				w.done = p.done
+			} else if p.text != "" {
+				o.emit(o.chunk(p.index, p.text))
+			}
+		}
+	}
+	o.drain()
+}
+
+// drain moves the head of the queue to ready for as long as it is ready.
+func (o *openAIEventGuard) drain() {
+	for len(o.queue) > 0 {
+		w := o.queue[0]
+		switch {
+		case w.field != nil:
+			if w.text != "" {
+				o.ready = append(o.ready, o.chunk(w.field.index, w.text))
+				w.text = ""
+			}
+			if !w.done {
+				return
+			}
+			delete(o.tails, w.field)
+		case w.doc != nil:
+			for _, c := range w.calls {
+				if !c.ready {
+					return
+				}
+				c.counted = 0
+			}
+			ev := w.ev
+			if data, err := encodeObject(w.doc); err == nil {
+				ev = replaceEventData(w.ev, data)
+			}
+			o.ready = append(o.ready, ev)
+		default:
+			o.ready = append(o.ready, w.ev)
+		}
+		o.heldBytes -= w.size
+		o.queue[0] = nil
+		o.queue = o.queue[1:]
+	}
+}
+
+func (o *openAIEventGuard) hold(ev []byte) bool {
+	if o.drop {
+		o.drop = false
+		return true
+	}
+	if w := o.take; w != nil {
+		o.take = nil
+		ready := true
+		for _, c := range w.calls {
+			ready = ready && c.ready
+		}
+		if ready && len(o.queue) == 0 {
+			return false // the call ended in its own first chunk
+		}
+		w.ev = append([]byte(nil), ev...)
+		w.size = len(w.ev)
+		for _, c := range w.calls {
+			if c.ready {
+				if fn, ok := c.tc["function"].(map[string]any); ok {
+					a, _ := fn["arguments"].(string)
+					c.counted = len(a)
+					w.size += c.counted
+				}
+			}
+		}
+		o.push(w)
+		return true
+	}
+	if len(o.queue) == 0 {
+		return false
+	}
+	o.push(&openAIWaiting{ev: append([]byte(nil), ev...)})
+	return true
+}
+
+func (o *openAIEventGuard) finish() [][]byte {
+	o.init()
+	o.closeCalls(-1)
+	for _, key := range o.g.open() {
+		for _, p := range o.g.flushPieces(key) {
+			if w := o.tails[p.field]; w != nil {
+				w.text += p.text
+				w.done = p.done
+			} else if p.text != "" {
+				o.emit(o.chunk(p.index, p.text))
+			}
+		}
+	}
+	return o.flushReady()
+}
+
+// emptyChoice reports whether a stream choice carries nothing: no finish
+// reason, no logprobs, a delta with no value in it.
+func emptyChoice(cm map[string]any) bool {
+	for k, v := range cm {
+		if k == "index" || v == nil {
+			continue
+		}
+		d, ok := v.(map[string]any)
+		if k != "delta" || !ok {
+			return false
+		}
+		for _, dv := range d {
+			if dv != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// onlyIndex reports whether a delta tool call has nothing left but its index.
+func onlyIndex(tc map[string]any) bool {
+	for k, v := range tc {
+		if k != "index" && v != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (o *openAIEventGuard) chunk(index int, text string) []byte {

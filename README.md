@@ -478,6 +478,16 @@ oversized event. The cost: a tool call reaches the caller when its block stops, 
 after text, not before the next text block's first holdback. Under `detect` the vendor's events go
 out as they come; only a tool input over 4 MB still makes the reply unguardable.
 
+OpenAI tool-call arguments (`tool_calls[].function.arguments`) are scanned the same way, with the
+same walk and the same 4 MB cap, under `choices[N].message.tool_calls[M].function.arguments.<leaf>`.
+A streamed call ends at its choice's `finish_reason`, so the chunk that starts it (id and name)
+waits there, each later `delta.tool_calls[].function.arguments` fragment is taken out of its chunk
+(a chunk left empty is dropped), and the joined arguments go out whole in the first chunk. Every
+chunk after it waits behind it, in the vendor's order; text the choice was still holding when the
+call started goes out ahead of it, and text after the call is still scanned joined to the text
+before it. Arguments past the cap go out unscanned and mark the reply unguardable, as Anthropic
+input does.
+
 **What it does to the wire.** Events that carry no guarded text pass byte-for-byte. A text delta
 is re-encoded with only its text replaced, one out for one in, plus one closing delta per text
 block that releases the held tail (for Anthropic, sent just before that block's stop, which waits
@@ -506,9 +516,8 @@ never waved through silently.
   per delta is not a latency a stream survives, and running it only on unstreamed replies would
   make coverage depend on a flag the caller sets. Names and addresses in a reply go through. The
   gateway refuses to boot with the guard on and no `regex` in `GATEWAY_DETECTORS`.
-- **Text and Anthropic tool input only.** OpenAI tool-call arguments
-  (`tool_calls[].function.arguments`) are relayed as they come, as are `thinking` / `reasoning`
-  deltas. OpenAI `logprobs` are *removed* beside a guarded reply, because they restate the masked
+- **Text and tool-call input only.** `thinking` / `reasoning` deltas and the deprecated OpenAI
+  `function_call.arguments` are relayed as they come. OpenAI `logprobs` are *removed* beside a guarded reply, because they restate the masked
   text token by token. Anthropic citations are *scanned*: each `cited_text` (in a `citations_delta`,
   or a text block's `citations` array) quotes its source verbatim and arrives whole, so it is masked
   in place and reported under `content[N].citations[M].cited_text`. Server-tool result blocks
