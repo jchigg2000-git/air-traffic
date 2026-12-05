@@ -252,6 +252,62 @@ func TestNotTakingPolicyCountsFromTheApply(t *testing.T) {
 	}
 }
 
+// A policy applied with an empty baseline is one the gateway treats as "none
+// applied" (spine_pull.go): it stays on its built-in default by design, and
+// its pulls are not failing. That must not raise the not-taking warning; a
+// non-empty baseline applied afterwards still must, once its grace passes.
+func TestNotTakingIgnoresAnEmptyBaseline(t *testing.T) {
+	st := store.New()
+	now := time.Now().UTC()
+	clock := now
+	st.SetNow(func() time.Time { return clock })
+	Apply(st, model.Policy{Baseline: ""})
+	defaultedHeartbeats(st, 10*time.Minute, now)
+	RefreshDrift(st, now.Add(policyTakeGrace+time.Minute))
+	if got := notTakingDrift(st); len(got) != 0 {
+		t.Fatalf("empty baseline applied, gateway defaulted by design: %+v", got)
+	}
+
+	Apply(st, model.Policy{Baseline: "healthcare"})
+	RefreshDrift(st, now.Add(policyTakeGrace+time.Second))
+	if got := notTakingDrift(st); len(got) != 1 {
+		t.Errorf("non-empty baseline not taken past its grace: %+v, want one", got)
+	}
+}
+
+// The grace runs from the FIRST apply of the revision the gateway has not
+// taken. A control plane that re-applies the same policy more often than the
+// grace must not keep restarting it; a different revision does restart it.
+func TestNotTakingGraceSurvivesReapplyingTheSameRevision(t *testing.T) {
+	st := store.New()
+	now := time.Now().UTC()
+	clock := now
+	st.SetNow(func() time.Time { return clock })
+	pol := model.Policy{Baseline: "healthcare", Vendors: map[string]map[string]any{"anthropic": {"zdr_attested": true}}}
+	Apply(st, pol)
+	defaultedHeartbeats(st, time.Minute, now)
+	for _, step := range []time.Duration{90 * time.Second, 3 * time.Minute} {
+		clock = now.Add(step)
+		Apply(st, pol) // the same revision, re-applied on a 90s timer
+	}
+	RefreshDrift(st, now.Add(policyTakeGrace+time.Second))
+	if got := notTakingDrift(st); len(got) != 1 {
+		t.Fatalf("re-applying the same revision hid the warning: %+v, want one", got)
+	}
+
+	// A different revision gets a full grace from its own apply.
+	clock = now.Add(3 * time.Minute)
+	Apply(st, model.Policy{Baseline: "fintech"})
+	RefreshDrift(st, clock.Add(time.Minute))
+	if got := notTakingDrift(st); len(got) != 0 {
+		t.Errorf("a new revision inside its grace: %+v", got)
+	}
+	RefreshDrift(st, clock.Add(policyTakeGrace+time.Second))
+	if got := notTakingDrift(st); len(got) != 1 {
+		t.Errorf("a new revision past its grace: %+v, want one", got)
+	}
+}
+
 func TestNoSplitBrainDriftWhenPolicyApplied(t *testing.T) {
 	st := store.New()
 	Apply(st, model.Policy{Baseline: "healthcare"})

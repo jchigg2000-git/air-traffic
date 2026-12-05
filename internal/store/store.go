@@ -3,6 +3,8 @@
 package store
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"sort"
 	"sync"
@@ -37,6 +39,12 @@ type Store struct {
 	policy           *model.Policy
 	policyFile       policyPersister
 	policyPersistErr error
+	// policySince is when the applied policy's current revision was FIRST
+	// applied. AppliedAt moves on every apply; this does not move when the
+	// same revision is re-applied (see SetPolicy and PolicyRevision).
+	policySince time.Time
+	// now stamps applies; tests step it with SetNow.
+	now func() time.Time
 
 	inferCaptures []model.InferenceCapture
 	gwReports     []model.GatewayRequestReport
@@ -72,6 +80,7 @@ func New() *Store {
 		apps:             make(map[string]model.App),
 		keys:             make(map[string]model.APIKey),
 		nextCallID:       1, nextObsID: 1, nextEventID: 1, nextDriftID: 1, nextInferID: 1,
+		now: time.Now,
 	}
 	s.seed()
 	return s
@@ -312,7 +321,10 @@ func (s *Store) ListDrift() []model.DriftRecord {
 func (s *Store) SetPolicy(p model.Policy) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p.AppliedAt = time.Now().UTC()
+	p.AppliedAt = s.now().UTC()
+	if s.policy == nil || !samePolicyRevision(*s.policy, p) {
+		s.policySince = p.AppliedAt
+	}
 	s.policy = &p
 	if s.policyFile != nil {
 		s.policyPersistErr = s.policyFile.save(p)
@@ -323,6 +335,35 @@ func (s *Store) GetPolicy() *model.Policy {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.policy
+}
+
+// PolicyRevision returns the applied policy (nil when none) and when its
+// current revision was first applied. Re-applying an identical policy moves
+// AppliedAt but not this, so a control plane that re-applies on a timer does
+// not keep restarting a clock that counts from the apply (PIVOT-13b's drift
+// grace). A policy loaded at boot counts from its persisted AppliedAt.
+func (s *Store) PolicyRevision() (*model.Policy, time.Time) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.policy, s.policySince
+}
+
+// SetNow replaces the clock that stamps applies. For tests: it lets one step
+// time between applies without sleeping.
+func (s *Store) SetNow(now func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.now = now
+}
+
+// samePolicyRevision reports whether two policies carry the same content,
+// ignoring when each was applied. JSON encoding sorts map keys, so equal
+// content encodes to equal bytes.
+func samePolicyRevision(a, b model.Policy) bool {
+	a.AppliedAt, b.AppliedAt = time.Time{}, time.Time{}
+	ja, errA := json.Marshal(a)
+	jb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && bytes.Equal(ja, jb)
 }
 
 // ---- credentials ----

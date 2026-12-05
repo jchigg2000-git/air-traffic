@@ -380,6 +380,11 @@ are **latency and success**.
   Remedy is PROPOSE-only and is gated by PIVOT-7. Hard limit: the report carries no values by
   design (`internal/model/gateway.go:5-6`), so an auto-authored proposal cannot populate
   `AllowList` — it can only state the location and ask a human to open that prompt.
+- ⬜ **PIVOT-13c** **The SPA does not show that drift is not being evaluated.** With
+  `AIRTRAFFIC_EMIT=off` nothing re-evaluates drift on a timer, and `/api/drift` and
+  `/api/gateway/status` now say `drift_status: "drift not evaluated (emit off)"` (2026-12-05); the
+  web views (`web/src/lib/api.ts` `drift`, `gatewayStatus`) ignore that field, so an empty drift
+  list there still reads as healthy. `CLAUDE-ORIGIN`.
 - ⬜ **PIVOT-10** **Per-app block-rate saturation** — block rate ≥0.9 over N≥20 per `AppID` from
   `store.ListGatewayReports` (`internal/store/gateway.go:70-78`). **Must not ship with any
   auto-remedy before PIVOT-9 exists**: alone it cannot separate "misconfigured" from "correctly

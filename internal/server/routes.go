@@ -271,7 +271,7 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDrift(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"drift": s.store.ListDrift()})
+	writeJSON(w, http.StatusOK, map[string]any{"drift": s.store.ListDrift(), "drift_status": s.driftStatus()})
 }
 
 // handleCostFacets exposes the per-vendor cost drill-down CONFIG: which dimensions each

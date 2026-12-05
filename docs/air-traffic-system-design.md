@@ -718,7 +718,7 @@ Control-plane process (`cmd/air-traffic-server`):
 | Var | Default | Effect |
 |---|---|---|
 | `AIRTRAFFIC_ADDR` | `127.0.0.1:8122` | listen address |
-| `AIRTRAFFIC_EMIT` | `on` | background emitter on/off |
+| `AIRTRAFFIC_EMIT` | `on` | background emitter on/off; `off` also stops periodic drift evaluation (only an apply refreshes it; status routes report `drift not evaluated (emit off)`) |
 | `AIRTRAFFIC_EMIT_INTERVAL_SECONDS` | `5` | emit tick cadence |
 | `AIRTRAFFIC_DATA_DIR` | `data/harness` | harness durable state (ratchet, corpus, pattern pack) **and the keystore** (`keys.json`) |
 | `AIRTRAFFIC_GATEWAY_KEY` | `gwk-demo` | client key the harness uses to drive the gateway |

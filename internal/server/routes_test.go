@@ -211,6 +211,27 @@ func TestDriftAndEnvConfig(t *testing.T) {
 	}
 }
 
+// With AIRTRAFFIC_EMIT=off nothing re-evaluates drift on a timer, so an empty
+// drift set is "not looked", and both status routes must say so rather than
+// read as healthy.
+func TestDriftStatusSaysWhenDriftIsNotEvaluated(t *testing.T) {
+	for _, off := range []bool{false, true} {
+		srv := New(store.New(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+		srv.SetDriftOff(off)
+		h := srv.Routes()
+		want := "evaluated"
+		if off {
+			want = "drift not evaluated (emit off)"
+		}
+		for _, path := range []string{"/api/drift", "/api/gateway/status"} {
+			code, body := req(t, h, "GET", path, nil)
+			if code != 200 || body["drift_status"] != want {
+				t.Errorf("emit off=%v %s: %d drift_status=%v, want %q", off, path, code, body["drift_status"], want)
+			}
+		}
+	}
+}
+
 // HasPlaintextSecretKey only reads key names, and secret_ref is the one key it
 // must skip — so the value under it needs its own shape check, or a pasted
 // vendor key is stored verbatim and served back on GET.

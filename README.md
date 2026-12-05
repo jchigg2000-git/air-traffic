@@ -59,7 +59,8 @@ go test ./...
 
 No CI runs these; run the checks in `CONTRIBUTING.md` before you push.
 
-Env: `AIRTRAFFIC_ADDR` (default `127.0.0.1:8122`), `AIRTRAFFIC_EMIT` (`on`),
+Env: `AIRTRAFFIC_ADDR` (default `127.0.0.1:8122`), `AIRTRAFFIC_EMIT` (`on`; `off` also stops
+periodic drift evaluation, see the drift note below),
 `AIRTRAFFIC_EMIT_INTERVAL_SECONDS` (`5`), `AIRTRAFFIC_ALLOWED_HOSTS` (extra hostnames accepted in
 `Host`; loopback and `localhost` always pass — see `SECURITY.md`).
 
@@ -287,11 +288,19 @@ report as app `env`.
 `GATEWAY_REDACT_ACTION=per_policy` reports in its heartbeat the baseline it pulled, or
 `action_defaulted` when it holds none and is enforcing its built-in `mask`. `/api/drift` raises a
 warning when the control plane has no policy applied while a gateway is still enforcing one, or
-its default; and when a policy *is* applied but a gateway has reported `action_defaulted` for more
-than two minutes (counted from the apply if that is later) — its pulls are failing, a baseline it
-cannot find, say. The two minutes cover a boot and the first pull after an apply, so those do not
+its default; and when a policy with a baseline *is* applied but a gateway has reported
+`action_defaulted` for more than two minutes — its pulls are failing, a baseline it cannot find,
+say. The two minutes count from the later of the gateway's first defaulted heartbeat and the
+**first** apply of the policy as it now stands: re-applying the identical policy does not restart
+them, applying a different one does. A policy applied with an empty baseline gives the gateway
+nothing to take (it treats it as none applied and stays on its default by design), so it raises
+no such warning. The two minutes cover a boot and the first pull after an apply, so those do not
 flap a warning; a gateway set to pull less often than that can raise it for up to one interval
-after a first apply. Upgrade the control plane before the gateways: one older than 2026-12-04
+after a first apply. **Drift warnings need `AIRTRAFFIC_EMIT` on:** drift is re-evaluated on the
+emitter's tick, and with `AIRTRAFFIC_EMIT=off` only an apply refreshes it, so a warning that
+depends on time passing (this one, or a heartbeat going stale) never fires; `/api/drift` and
+`/api/gateway/status` then report `drift_status: "drift not evaluated (emit off)"` instead of
+`"evaluated"`. Upgrade the control plane before the gateways: one older than 2026-12-04
 rejects a heartbeat carrying `action_defaulted` (an unknown field, `400`) until the gateway takes
 a policy.
 

@@ -88,6 +88,11 @@ func (s *Store) EnablePolicyPersistence(dir string) error {
 	}
 	if p != nil {
 		s.policy = p
+		// The revision's first apply is not persisted; its last apply is.
+		// Drift's grace counts from the later of this and a gateway's
+		// defaulted run, which after a restart begins at its first heartbeat
+		// to this process, so the earlier stamp would never be the later one.
+		s.policySince = p.AppliedAt
 	}
 	return nil
 }

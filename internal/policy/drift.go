@@ -55,17 +55,22 @@ func RefreshDrift(st *store.Store, ts time.Time) {
 // (PIVOT-13b): its pulls keep failing, so the policy is not what it enforces.
 func gatewayDrift(st *store.Store, ts time.Time) []model.DriftRecord {
 	expected := false
-	pol := st.GetPolicy()
+	pol, revisionSince := st.PolicyRevision()
 	if pol != nil {
 		if b, ok := BaselineByID(pol.Baseline); ok {
 			expected = b.PIIRedaction != "off"
 		}
 	}
 	var splitBrain, notTaking []model.EnforcementReport
-	if pol == nil {
+	switch {
+	case pol == nil:
 		splitBrain = enforcingWithoutPolicy(st)
-	} else {
-		notTaking = notTakingPolicy(st, pol.AppliedAt, ts)
+	case pol.Baseline != "":
+		// An applied policy with an empty baseline gives the gateway nothing
+		// to take: it treats it as none applied and stays on its default by
+		// design (internal/gateway/spine_pull.go), so that is not a failing
+		// pull. Neither did it raise anything before PIVOT-13b.
+		notTaking = notTakingPolicy(st, revisionSince, ts)
 	}
 	var records []model.DriftRecord
 	for _, a := range st.ListAdapters() {
@@ -165,9 +170,10 @@ const policyTakeGrace = 2 * time.Minute
 
 // notTakingPolicy returns the fresh heartbeats that have reported
 // ActionDefaulted for longer than policyTakeGrace, counted from when the
-// policy was applied if that is later, sorted by gateway id. Freshness is
-// wall-clock, as in enforcingWithoutPolicy; the grace is measured against
-// ts, the time drift is computed for.
+// policy's current revision was FIRST applied if that is later (re-applying
+// the same revision does not restart it; store.PolicyRevision), sorted by
+// gateway id. Freshness is wall-clock, as in enforcingWithoutPolicy; the
+// grace is measured against ts, the time drift is computed for.
 func notTakingPolicy(st *store.Store, appliedAt, ts time.Time) []model.EnforcementReport {
 	cutoff := time.Now().UTC().Add(-model.GatewayStaleAfter)
 	var out []model.EnforcementReport

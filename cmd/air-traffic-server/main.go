@@ -98,6 +98,12 @@ func main() {
 		policy.RefreshDrift(st, time.Now().UTC())
 		go em.Run(emitCtx)
 		log.Info("synthetic emitter running", "interval", interval.String())
+	} else {
+		// Drift is re-evaluated on the emitter's tick; without it only an
+		// apply refreshes it, so time-based warnings (a gateway that never
+		// takes the applied policy) cannot fire. Reported, not hidden.
+		app.SetDriftOff(true)
+		log.Warn("AIRTRAFFIC_EMIT=off: drift is evaluated only when a policy is applied")
 	}
 
 	// Host/Origin guard: loopback binding keeps the network out, not the

@@ -229,5 +229,6 @@ func (s *Server) handleGatewayStatus(w http.ResponseWriter, r *http.Request) {
 		"keystore_version":     s.store.KeySnapshot().Version,
 		"keystore_error":       keystoreErr,
 		"policy_error":         policyErr,
+		"drift_status":         s.driftStatus(),
 	})
 }

@@ -29,6 +29,22 @@ type Server struct {
 	// them open — the posture this repo shipped with, reported honestly rather
 	// than silently (see requireAdminWrite).
 	adminKey string
+	// driftOff is set when AIRTRAFFIC_EMIT=off: nothing then re-evaluates
+	// drift on a timer (only an apply does), so an empty drift set means
+	// "not looked", not "healthy", and the status routes say so.
+	driftOff bool
+}
+
+// SetDriftOff marks drift as not periodically evaluated (AIRTRAFFIC_EMIT=off).
+func (s *Server) SetDriftOff(off bool) { s.driftOff = off }
+
+// driftStatus is what the drift and gateway-status routes report about
+// whether drift is being evaluated at all.
+func (s *Server) driftStatus() string {
+	if s.driftOff {
+		return "drift not evaluated (emit off)"
+	}
+	return "evaluated"
 }
 
 // New constructs a Server and seeds the audit stream.
