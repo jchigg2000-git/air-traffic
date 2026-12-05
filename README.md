@@ -297,8 +297,10 @@ nothing to take (it treats it as none applied and stays on its default by design
 no such warning. The two minutes cover a boot and the first pull after an apply, so those do not
 flap a warning; a gateway set to pull less often than that can raise it for up to one interval
 after a first apply. **Drift warnings need `AIRTRAFFIC_EMIT` on:** drift is re-evaluated on the
-emitter's tick, and with `AIRTRAFFIC_EMIT=off` only an apply refreshes it, so a warning that
-depends on time passing (this one, or a heartbeat going stale) never fires; `/api/drift` and
+emitter's tick, and with `AIRTRAFFIC_EMIT=off` only an apply refreshes it and its result then
+stands until the next apply, so a warning that depends on time passing (this one, or a heartbeat
+going stale) shows only if an apply happens to land after it is due, and does not clear when the
+cause does; `/api/drift` and
 `/api/gateway/status` then report `drift_status: "drift not evaluated (emit off)"` instead of
 `"evaluated"`. Upgrade the control plane before the gateways: one older than 2026-12-04
 rejects a heartbeat carrying `action_defaulted` (an unknown field, `400`) until the gateway takes
