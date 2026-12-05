@@ -101,7 +101,8 @@ func main() {
 	} else {
 		// Drift is re-evaluated on the emitter's tick; without it only an
 		// apply refreshes it, so time-based warnings (a gateway that never
-		// takes the applied policy) cannot fire. Reported, not hidden.
+		// takes the applied policy) show only when a policy is applied
+		// again, never by the clock alone. Reported, not hidden.
 		app.SetDriftOff(true)
 		log.Warn("AIRTRAFFIC_EMIT=off: drift is evaluated only when a policy is applied")
 	}
