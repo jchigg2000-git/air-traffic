@@ -85,7 +85,9 @@ that returns `501 proxy_not_normalized` (`internal/synthetic/synthetic.go`). A c
 an adapter a real network path is a conversation before it is a pull request. The one component
 that touches real bytes is the gateway, and only when you point it at a real upstream.
 
-**Stdlib only, and it is enforced.** There is no `go.sum`, and none may appear.
+**Stdlib only.** `go test ./cmd/air-traffic-server` enforces it for the control-plane binary; since
+CI was removed (2026-12-04) nothing checks for a `go.sum`, so review is the only gate for the
+gateway. There is no `go.sum`, and none may appear.
 Adding a Go dependency is not a code-review decision — raise it first. The web side has
 dependencies; the Go side does not.
 

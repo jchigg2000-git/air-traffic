@@ -537,3 +537,13 @@ Rejected: "On by default" (every reply guarded, every stream takes the holdback 
 mine — drop it" (revert the guard); "Defer".
 Scope: this ratifies shipping the guard and its opt-in default. The design choices inside that
 entry (holdback size, sync point, in-process detectors only) were not put to you separately.
+
+## 2026-12-08 — Correction to 2026-08-15 "Policy persists; the stdlib-only constraint holds"
+
+A factual correction, not a new decision. That entry's "the CI guard stands" no longer holds: the
+GitHub Actions workflow, including its no-`go.sum` check, was removed 2026-12-04. The only
+remaining guard is `cmd/air-traffic-server/depisolation_test.go`, which covers the control-plane
+binary's closure only; nothing checks the gateway. Also on the record: the storage answer was a
+chip selection of the agent-recommended option ("Policy persistence only (Recommended)"), whose
+text described a dependency as costing "the repo's most distinctive property". Stdlib-only itself
+was never put to the owner as its own question.

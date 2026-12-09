@@ -10,7 +10,7 @@ Status: **BUILT** — this document is a build-history record of the plan as wri
 The backend below shipped; current status lives in [`../../ROADMAP.md`](../../ROADMAP.md) §1, which
 wins on any conflict. (Its §13 acceptance checklist was re-run line-by-line 2026-11-27; six of
 seven lines hold. The byte-identical line stays open as `OWED-3` in the roadmap.) · Ports: API `8122` (`AIRTRAFFIC_ADDR`), web dev `5202` (Phase 2)
-Sibling reference (read-only): it-scorecard — a private predecessor project, not published.
+Sibling reference (read-only): it-scorecard.
 
 ---
 
