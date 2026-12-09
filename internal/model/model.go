@@ -1,5 +1,5 @@
 // Package model holds the domain types for the Air-Traffic control plane.
-// Mirrors the model package of it-scorecard (the author's earlier, unpublished predecessor project; no third-party code), extended for AI-vendor control surfaces.
+// Mirrors the model package of it-scorecard, extended for AI-vendor control surfaces.
 package model
 
 import "time"

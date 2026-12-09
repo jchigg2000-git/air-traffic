@@ -342,13 +342,13 @@ Gateway Traffic page and the keystore.**
 
 ### §7.3 Tier 1 — blast radius (the "user opens the wrong thing" ask)
 
-- ⛔ **PIVOT-7** **Pattern-pack retraction path — BLOCKS all pack automation.** `ApproveProposal`
+- ⬜ **PIVOT-7** **Pattern-pack retraction path — recommended before any pack automation.** `ApproveProposal`
   only appends (`internal/harness/flywheel.go:666`); `allow_list` is the one kind that *removes*
   detection; approval is permanent. A stale suppression (`manual-person-m2m-interests`) already
   sits in the running pack for a client that no longer exists, unretirable without wiping the
   volume and destroying the ratchet history. Spec already written:
   `docs/plans/TODO-gateway-deferred.md:36-40`.
-  **⛔ BLOCKS:** nothing automated may touch the pattern pack until this exists — *including
+  **Recommended gate (agent reasoning, not an owner instruction):** nothing automated may touch the pattern pack until this exists — *including
   auto-authoring*, because a flood of auto-authored proposals into a UI with a one-click Approve is
   an auto-approver with extra steps. (This marker is `CLAUDE-ORIGIN` reasoning, not an owner
   instruction — it gates only §7.4's PIVOT-9 remedy path, which is itself agent-proposed.)
