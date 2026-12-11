@@ -77,12 +77,13 @@ A few things about this codebase are deliberate and will look like bugs if you d
 [`CLAUDE.md`](CLAUDE.md) is the short form of the working agreement;
 [`ROADMAP.md`](ROADMAP.md) is the long form of what is open.
 
-**The backend is synthetic, and that is the product rather than a placeholder.** Nothing in the
+**The backend is synthetic today, and it says so.** Nothing in the
 control plane makes an outbound call to a vendor. `/synthetic/{vendor}/{native-path}` serves a
 replica the binary hosts itself — a hand-written fixture for seven vendors, a labeled generic
 envelope for the other nine — and adapter `proxy` mode is a deliberate stub
 that returns `501 proxy_not_normalized` (`internal/synthetic/synthetic.go`). A change that gives
-an adapter a real network path is a conversation before it is a pull request. The one component
+an adapter a real network path changes what README promises a reader, so open an issue first and
+update README's "no vendor is really contacted" note in the same change. The one component
 that touches real bytes is the gateway, and only when you point it at a real upstream.
 
 **Stdlib only.** `go test ./cmd/air-traffic-server` enforces it for the control-plane binary; since
