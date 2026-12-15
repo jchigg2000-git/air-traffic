@@ -547,3 +547,15 @@ binary's closure only; nothing checks the gateway. Also on the record: the stora
 chip selection of the agent-recommended option ("Policy persistence only (Recommended)"), whose
 text described a dependency as costing "the repo's most distinctive property". Stdlib-only itself
 was never put to the owner as its own question.
+
+## 2026-12-15 — GitHub Actions CI restored
+
+Owner, 2026-12-15: "add the github actions on pii detect and air traffic". This supersedes the
+2026-12-04 instruction that removed the workflow ("no GitHub Actions anywhere") for this repo.
+`.github/workflows/ci.yml` is back as it was before `c7b77b0`, with each action pinned to a commit
+SHA: Go (gofmt, no-`go.sum` check, vet, build, `go test -race`), the log-leak guard, web (audit,
+build, test) and both Docker image builds, on every push to `main` and every pull request, with
+`contents: read` only.
+It also supersedes one sentence of the 2026-12-08 correction: the no-`go.sum` check stands again,
+so "nothing checks the gateway" no longer holds for a third-party module entering the build.
+Dependabot's `github-actions` entry stays, and now has a workflow to update.

@@ -1,5 +1,7 @@
 # air-traffic
 
+[![CI](https://github.com/jchigg2000-git/air-traffic/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jchigg2000-git/air-traffic/actions/workflows/ci.yml)
+
 **Enterprise AI Control Plane** — a unified control + observability *spine* across every
 major AI vendor.
 
@@ -57,7 +59,8 @@ go run ./cmd/air-traffic-server
 go test ./...
 ```
 
-No CI runs these; run the checks in `CONTRIBUTING.md` before you push.
+CI runs these, and the rest of the checks in `CONTRIBUTING.md`, on every push to `main` and every
+pull request. Run them yourself before you push.
 
 Env: `AIRTRAFFIC_ADDR` (default `127.0.0.1:8122`), `AIRTRAFFIC_EMIT` (`on`; `off` also stops
 periodic drift evaluation, see the drift note below),

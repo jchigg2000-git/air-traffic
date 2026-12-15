@@ -45,7 +45,8 @@ npm run build       # tsc --noEmit && vite build
 npm test            # vitest run
 ```
 
-All of it should be clean; nothing runs these for you, so run them before you push. The Go tests
+All of it should be clean. CI (`.github/workflows/ci.yml`) runs the same checks on every push to
+`main` and every pull request, so run them before you push. The Go tests
 need no network, no database and no Docker; the ones that exercise the gateway stand up their own
 listeners on ephemeral ports.
 
@@ -86,9 +87,9 @@ an adapter a real network path changes what README promises a reader, so open an
 update README's "no vendor is really contacted" note in the same change. The one component
 that touches real bytes is the gateway, and only when you point it at a real upstream.
 
-**Stdlib only.** `go test ./cmd/air-traffic-server` enforces it for the control-plane binary; since
-CI was removed (2026-12-04) nothing checks for a `go.sum`, so review is the only gate for the
-gateway. There is no `go.sum`, and none may appear.
+**Stdlib only.** `go test ./cmd/air-traffic-server` enforces it for the control-plane binary, and
+CI fails the build if a `go.sum` appears, which covers the gateway too. There is no `go.sum`, and
+none may appear.
 Adding a Go dependency is not a code-review decision — raise it first. The web side has
 dependencies; the Go side does not.
 
