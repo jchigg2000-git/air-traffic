@@ -1035,6 +1035,12 @@ func TestResponseGuardCapAtTheEndIsNoCut(t *testing.T) {
 // quarter of the cap, sent four bytes at a time, and the stream with its
 // framing is over eight times the cap.
 func TestResponseGuardToolInputCapCountsInput(t *testing.T) {
+	// The scaled-down cap tests no longer run at the production value, so pin
+	// it here: the README promises 4 MB, and a lower cap sends more replies out
+	// unscanned under fail-open.
+	if maxHeldEventBytes != 4<<20 {
+		t.Fatalf("the production cap is %d bytes, want 4 MiB (the README's 4 MB)", maxHeldEventBytes)
+	}
 	defer func(was int) { maxHeldEventBytes = was }(maxHeldEventBytes)
 	maxHeldEventBytes = 16 << 10
 	input := `{"path":"notes.txt","content":"` + strings.Repeat("lorem ipsum ", (maxHeldEventBytes/4)/12) + `SSN 900-12-3456"}`

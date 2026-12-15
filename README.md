@@ -59,8 +59,8 @@ go run ./cmd/air-traffic-server
 go test ./...
 ```
 
-CI runs these, and the rest of the checks in `CONTRIBUTING.md`, on every push to `main` and every
-pull request. Run them yourself before you push.
+CI runs the tests, and the rest of the checks in `CONTRIBUTING.md`, on every push to `main` and
+every pull request. Run them yourself before you push.
 
 Env: `AIRTRAFFIC_ADDR` (default `127.0.0.1:8122`), `AIRTRAFFIC_EMIT` (`on`; `off` also stops
 periodic drift evaluation, see the drift note below),
