@@ -508,13 +508,20 @@ func TestResponseGuardOpenAIToolArgumentsAsObject(t *testing.T) {
 }
 
 // A vendor that pads every chunk (Azure's content_filter_results, an empty
-// content, a repeated role) and cuts a 1 MB arguments string into 1-byte
-// fragments: the padding is framing, not held, so the call is scanned under
-// the 4 MB cap — not refused under fail-closed — and what the guard really
-// holds never passes the cap. Before, each padded chunk was held whole and
-// counted, and the call was given up on at the cap.
+// content, a repeated role) and cuts an arguments string a quarter the size
+// of the cap into 1-byte fragments: the padding is framing, not held, so the
+// call is scanned under the cap — not refused under fail-closed — and what
+// the guard really holds never passes the cap. Before, each padded chunk was
+// held whole and counted, and the call was given up on at the cap.
+//
+// The scenario is the production one (a 1 MB call under the 4 MB cap) scaled
+// down 256 times so it runs in seconds under -race: the same 1-byte
+// fragments, the same padding per chunk, and the same proportions — the call
+// is a quarter of the cap, and the padded stream is over a hundred times it.
 func TestResponseGuardOpenAIToolArgumentsPaddedChunksUnderTheCap(t *testing.T) {
-	input := `{"blob":"` + strings.Repeat("lorem ipsum ", (1<<20)/12) + `SSN 900-12-3456"}`
+	defer func(was int) { maxHeldEventBytes = was }(maxHeldEventBytes)
+	maxHeldEventBytes = 16 << 10
+	input := `{"blob":"` + strings.Repeat("lorem ipsum ", (maxHeldEventBytes/4)/12) + `SSN 900-12-3456"}`
 	want, _ := maskedArgs(t, input)
 	g := newTestResponseGuard(actionMask)
 	o := &openAIEventGuard{g: g}
@@ -535,8 +542,9 @@ func TestResponseGuardOpenAIToolArgumentsPaddedChunksUnderTheCap(t *testing.T) {
 		return n + len(sg.buf)
 	}
 	var out []byte
-	peak := 0
+	peak, fed := 0, 0
 	feed := func(b []byte) {
+		fed += len(b)
 		out = append(out, sg.feed(b)...)
 		peak = max(peak, held())
 	}
@@ -556,7 +564,10 @@ func TestResponseGuardOpenAIToolArgumentsPaddedChunksUnderTheCap(t *testing.T) {
 	out = append(out, sg.end()...)
 
 	if sg.unguardable || sg.stopped {
-		t.Fatalf("a 1 MB call in padded 1-byte fragments was given up on (unguardable=%v, stopped=%v)", sg.unguardable, sg.stopped)
+		t.Fatalf("a %d-byte call in padded 1-byte fragments was given up on (unguardable=%v, stopped=%v)", len(input), sg.unguardable, sg.stopped)
+	}
+	if fed < 100*maxHeldEventBytes {
+		t.Fatalf("the padded stream is %d bytes, under 100 times the %d-byte cap: too small to prove the padding is not held", fed, maxHeldEventBytes)
 	}
 	if peak > maxHeldEventBytes {
 		t.Errorf("the guard held %d bytes, past the %d-byte cap", peak, maxHeldEventBytes)
@@ -571,13 +582,19 @@ func TestResponseGuardOpenAIToolArgumentsPaddedChunksUnderTheCap(t *testing.T) {
 }
 
 // A vendor that repeats the call's id, type and function.name on every
-// fragment and cuts a 1 MB arguments string into 1-byte fragments: the
-// repeats carry nothing new, so they are folded into the held first chunk and
-// not counted; the call is scanned under the 4 MB cap — not refused under
-// fail-closed — and what the guard holds never passes the cap. Before, every
-// such chunk was held whole and counted, and the call was given up on.
+// fragment and cuts an arguments string a quarter the size of the cap into
+// 1-byte fragments: the repeats carry nothing new, so they are folded into
+// the held first chunk and not counted; the call is scanned under the cap —
+// not refused under fail-closed — and what the guard holds never passes the
+// cap. Before, every such chunk was held whole and counted, and the call was
+// given up on.
+//
+// Scaled down 256 times from the production cap, in the same proportions, as
+// TestResponseGuardOpenAIToolArgumentsPaddedChunksUnderTheCap is.
 func TestResponseGuardOpenAIToolArgumentsRepeatedCallFieldsUnderTheCap(t *testing.T) {
-	input := `{"blob":"` + strings.Repeat("lorem ipsum ", (1<<20)/12) + `SSN 900-12-3456"}`
+	defer func(was int) { maxHeldEventBytes = was }(maxHeldEventBytes)
+	maxHeldEventBytes = 16 << 10
+	input := `{"blob":"` + strings.Repeat("lorem ipsum ", (maxHeldEventBytes/4)/12) + `SSN 900-12-3456"}`
 	want, _ := maskedArgs(t, input)
 	g := newTestResponseGuard(actionMask)
 	o := &openAIEventGuard{g: g}
@@ -596,8 +613,9 @@ func TestResponseGuardOpenAIToolArgumentsRepeatedCallFieldsUnderTheCap(t *testin
 		return n + len(sg.buf)
 	}
 	var out []byte
-	peak := 0
+	peak, fed := 0, 0
 	feed := func(b []byte) {
+		fed += len(b)
 		out = append(out, sg.feed(b)...)
 		peak = max(peak, held())
 	}
@@ -614,7 +632,10 @@ func TestResponseGuardOpenAIToolArgumentsRepeatedCallFieldsUnderTheCap(t *testin
 	out = append(out, sg.end()...)
 
 	if sg.unguardable || sg.stopped {
-		t.Fatalf("a 1 MB call in 1-byte fragments repeating id/type/name was given up on (unguardable=%v, stopped=%v)", sg.unguardable, sg.stopped)
+		t.Fatalf("a %d-byte call in 1-byte fragments repeating id/type/name was given up on (unguardable=%v, stopped=%v)", len(input), sg.unguardable, sg.stopped)
+	}
+	if fed < 50*maxHeldEventBytes {
+		t.Fatalf("the stream is %d bytes, under 50 times the %d-byte cap: too small to prove the repeats are not held", fed, maxHeldEventBytes)
 	}
 	if peak > maxHeldEventBytes {
 		t.Errorf("the guard held %d bytes, past the %d-byte cap", peak, maxHeldEventBytes)

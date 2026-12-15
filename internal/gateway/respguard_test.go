@@ -1030,9 +1030,14 @@ func TestResponseGuardCapAtTheEndIsNoCut(t *testing.T) {
 // The cap on a tool call's input counts the input. It used to count every
 // held delta's SSE framing too, so a 1 MB input sent four bytes at a time
 // (about 130 bytes of framing per four of input) was given up on long before
-// 4 MB, and under fail-closed the reply was refused.
+// 4 MB, and under fail-closed the reply was refused. Scaled down 256 times so
+// it runs in seconds under -race, in the same proportions: the input is a
+// quarter of the cap, sent four bytes at a time, and the stream with its
+// framing is over eight times the cap.
 func TestResponseGuardToolInputCapCountsInput(t *testing.T) {
-	input := `{"path":"notes.txt","content":"` + strings.Repeat("lorem ipsum ", 1<<20/12) + `SSN 900-12-3456"}`
+	defer func(was int) { maxHeldEventBytes = was }(maxHeldEventBytes)
+	maxHeldEventBytes = 16 << 10
+	input := `{"path":"notes.txt","content":"` + strings.Repeat("lorem ipsum ", (maxHeldEventBytes/4)/12) + `SSN 900-12-3456"}`
 	// No ping after every fragment here: queued pings are held events, and
 	// the cap rightly counts those.
 	stream := strings.ReplaceAll(anthropicBlocksSSE([]string{"Writing the file.", "tool:write:" + input}, 4),
@@ -1041,10 +1046,13 @@ func TestResponseGuardToolInputCapCountsInput(t *testing.T) {
 		chain:  &detect.Chain{Detectors: []detect.Detector{detect.NewRegex()}},
 		action: actionMask, holdback: 64, channels: map[string]*textChannel{},
 	}
+	if len(stream) < 4*maxHeldEventBytes {
+		t.Fatalf("the stream is %d bytes, under 4 times the %d-byte cap: too small to prove framing is not counted", len(stream), maxHeldEventBytes)
+	}
 	sg := &sseGuard{g: g, eg: &anthropicEventGuard{g: g}, failClosed: true}
 	out := string(sg.feed([]byte(stream))) + string(sg.end())
 	if sg.unguardable || sg.stopped {
-		t.Fatalf("a 1 MB tool input was given up on (unguardable=%v, stopped=%v)", sg.unguardable, sg.stopped)
+		t.Fatalf("a %d-byte tool input was given up on (unguardable=%v, stopped=%v)", len(input), sg.unguardable, sg.stopped)
 	}
 	if strings.Contains(out, "900-12-3456") || !strings.Contains(anthropicToolInputs(t, out)[1], "SSN [SSN]") {
 		t.Errorf("the input was not scanned")
